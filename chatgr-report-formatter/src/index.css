@@ -27,8 +27,83 @@
   --color-signal-500: #1f7a5f;
   --color-signal-600: #14624c;
   --color-signal-700: #0f4d3c;
+  --color-signal-hover: #0f4d3c;
 
   --radius-panel: 0.75rem;
+}
+
+@layer base {
+  /*
+   * Dark theme: inverts only the neutral surface/ink scale and adjusts the
+   * tinted feedback panels. `ink-950` stays fixed for the sidebar and overlays.
+   */
+  html[data-theme="dark"] {
+    color-scheme: dark;
+
+    --color-ink-900: #e8eef0;
+    --color-ink-800: #d5e0e4;
+    --color-ink-700: #b9c9cf;
+    --color-ink-600: #9aadb4;
+    --color-ink-500: #82979f;
+
+    --color-paper: #0b1216;
+    --color-surface: #111c21;
+    --color-line: #22323a;
+    --color-line-strong: #354a53;
+
+    --color-signal-50: #10231d;
+    --color-signal-100: #163329;
+    --color-signal-200: #214d3e;
+    --color-signal-300: #2e6b55;
+    --color-signal-400: #4f9d85;
+    --color-signal-500: #3f9178;
+    --color-signal-600: #14624c;
+    --color-signal-700: #9fd9c4;
+    --color-signal-hover: #1b7057;
+
+    --color-red-50: #2a1215;
+    --color-red-100: #3a171b;
+    --color-red-200: #5a232a;
+    --color-red-300: #7a2f39;
+    --color-red-400: #f87171;
+    --color-red-500: #f87171;
+    --color-red-600: #fca5a5;
+    --color-red-700: #fecaca;
+    --color-red-800: #fecdd3;
+    --color-red-900: #ffe4e6;
+
+    --color-amber-50: #2a1e0b;
+    --color-amber-100: #3a2a0f;
+    --color-amber-200: #5a4218;
+    --color-amber-500: #f59e0b;
+    --color-amber-600: #fbbf24;
+    --color-amber-700: #fcd34d;
+    --color-amber-800: #fde68a;
+    --color-amber-900: #fffbeb;
+
+    --color-emerald-50: #0c241b;
+    --color-emerald-100: #103227;
+    --color-emerald-200: #1b4a3a;
+    --color-emerald-700: #a7f3d0;
+
+    --color-sky-50: #0c2030;
+    --color-sky-200: #1e3f5c;
+    --color-sky-800: #bae6fd;
+  }
+
+  html[data-theme="dark"] body {
+    background-color: var(--color-paper);
+    color: var(--color-ink-900);
+  }
+
+  html[data-theme="dark"] ::-webkit-scrollbar-thumb {
+    background-color: #354a53;
+    border-color: var(--color-paper);
+  }
+
+  html[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
+    background-color: #4a646f;
+  }
 }
 
 @layer base {

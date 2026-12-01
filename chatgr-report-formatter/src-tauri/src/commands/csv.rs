@@ -60,11 +60,42 @@ pub fn apply_cleaning_rules(
     rules: CleaningRules,
     delimiter: Option<String>,
 ) -> Result<CleaningSummary, String> {
+    let cleaned = read_and_clean_csv(&path, &rules, delimiter)?;
+    Ok(cleaned.summary)
+}
+
+pub(crate) struct CleanedCsv {
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub summary: CleaningSummary,
+}
+
+/// Reads the whole CSV, applies the in-memory cleaning rules and merges the
+/// reader warnings into the cleaning summary. Shared by cleaning previews and
+/// metrics analysis so both commands report identical results.
+pub(crate) fn read_and_clean_csv(
+    path: &str,
+    rules: &CleaningRules,
+    delimiter: Option<String>,
+) -> Result<CleanedCsv, String> {
     let delim_char = delimiter.and_then(|d| d.chars().next());
-    // Read all rows to apply cleaning rules across the entire dataset
-    let preview = CsvReader::read_preview(&path, delim_char, usize::MAX)?;
-    let (_, summary) = CleaningEngine::process(&preview.headers, &preview.rows, &rules);
-    Ok(summary)
+    let preview = CsvReader::read_preview(path, delim_char, usize::MAX)?;
+    let (cleaned_rows, mut summary) =
+        CleaningEngine::process(&preview.headers, &preview.rows, rules);
+
+    // Surface reader-level warnings (delimiter detection, irregular rows, etc.)
+    // alongside the cleaning warnings so the user gets a single report.
+    for warning in preview.warnings {
+        if !summary.warnings.iter().any(|existing| existing == &warning) {
+            summary.warnings.push(warning);
+        }
+    }
+
+    Ok(CleanedCsv {
+        headers: preview.headers,
+        rows: cleaned_rows,
+        summary,
+    })
 }
 
 #[cfg(test)]

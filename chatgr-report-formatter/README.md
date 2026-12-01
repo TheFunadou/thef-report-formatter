@@ -1,35 +1,78 @@
-# React + TypeScript + Vite
+# ChatGR Reportes
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+> Documentación general, licencia y guía de contribución: [README principal](../README.md).
 
-Currently, two official plugins are available:
+Aplicación de escritorio **offline** para convertir exportaciones CSV de un CRM en reportes comerciales listos para usar. Todo el procesamiento, la persistencia y la generación de archivos ocurren en la computadora del usuario: no hay servidor, API remota ni telemetría.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Funciones principales
 
-## React Compiler
+- Importa uno o varios CSV mediante el diálogo nativo o arrastrándolos sobre la ventana.
+- Procesa un archivo con el flujo individual y varios archivos como lote, generando un reporte independiente por CSV.
+- Limpia datos en memoria (fechas, duplicados, vacíos y estatus) sin modificar los archivos originales.
+- Genera libros **XLSX** completos o **PDF ejecutivos** sin filas RAW ni datos de contacto.
+- Usa categorías configurables de estatus, prioridad, origen y medio, con colores y marca de conversión.
+- Registra los CSV procesados en una biblioteca local para volver a abrirlos o revincularlos.
+- Permite abrir el reporte generado o mostrarlo en su carpeta desde la propia aplicación.
+- Ofrece tema claro/oscuro, vista previa paginada y textos en español de México.
 
-The React Compiler is enabled on this template. See [this documentation](https://react.dev/learn/react-compiler) for more information.
+## Requisitos de desarrollo
 
-Note: This will impact Vite dev & build performances.
-You can also try [the experimental native React Compiler support in plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react/README.md#rust-react-compiler) by using `compiler: true` in the plugin options instead of using the Babel plugin.
+- Node.js 22 o superior y **pnpm**.
+- Rust 1.90 o superior.
+- Dependencias de Tauri v2 para el sistema operativo (WebKitGTK en Linux, WebView2 en Windows, WebKit en macOS).
 
-## Expanding the Oxlint configuration
+## Comandos
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
+```bash
+# Instalar dependencias del frontend
+pnpm install
 
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+# Desarrollo solo del frontend en el navegador
+pnpm dev
+
+# Aplicación de escritorio en modo desarrollo
+pnpm tauri dev
+
+# Pruebas y verificaciones
+pnpm test
+pnpm lint
+pnpm build
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+# Compilar la aplicación de escritorio y sus instaladores
+pnpm tauri build
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+Los artefactos de compilación se generan en `src-tauri/target/release/bundle/` según el sistema operativo (deb/rpm/AppImage en Linux, MSI/NSIS en Windows, DMG/app en macOS).
+
+## Datos locales
+
+- La base SQLite se guarda en el directorio de datos de la aplicación administrado por Tauri.
+- Contiene preferencias, categorías comerciales y metadatos de los CSV de la biblioteca.
+- **No** almacena los CSV completos ni copia los archivos originales.
+- Los reportes se escriben en la carpeta de exportación configurada por el usuario.
+
+## Arquitectura
+
+```text
+src/                      Interfaz React + TypeScript + Vite
+  components/             Layout, sidebar y componentes base
+  features/               Onboarding, inicio, biblioteca, limpieza, exportación y configuración
+  lib/tauri.ts            Contratos tipados y mocks de pruebas para los comandos Tauri
+src-tauri/src/
+  commands/               Comandos Tauri (validación y coordinación)
+  domain/                 Modelos, limpieza, normalización, métricas y reglas de reporte
+  infrastructure/         CSV, SQLite, sistema de archivos, XLSX y PDF
+```
+
+La UI no calcula métricas comerciales ni accede a rutas arbitrarias: los comandos Tauri validan la entrada y delegan en los servicios de dominio e infraestructura.
+
+## Licencia
+
+Este proyecto se distribuye bajo la **licencia MIT**. Consulta el archivo [LICENSE](../LICENSE).
+
+---
+
+<sub>Proyecto original creado y mantenido por <a href="https://github.com/TheFunadou">thefunadou</a>.</sub>

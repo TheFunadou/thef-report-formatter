@@ -2,6 +2,7 @@ import type { AppSettings, DimensionCategory } from '../types/dimensions'
 import type { CsvFileMetadata, CsvPreviewData } from '../types/csv'
 import type { SourceFileItem } from '../types/sourceFiles'
 import type { CleaningRules, CleaningSummary } from '../types/cleaning'
+import type { ExportReportInput, ExportReportResult } from '../types/report'
 
 /**
  * Tauri API wrapper allowing mocking in tests without requiring real Tauri runtime.
@@ -99,6 +100,49 @@ export async function pickCsvFilesDialog(multiple: boolean): Promise<string[]> {
   return []
 }
 
+export type FileDropEvent = {
+  type: 'enter' | 'over' | 'drop' | 'leave'
+  paths: string[]
+}
+
+/**
+ * Subscribes to the native file drop events emitted by the Tauri webview.
+ *
+ * Tauri intercepts the browser drag-and-drop, so HTML5 `File.path` is not
+ * available. The returned function unsubscribes. In a plain browser (and in
+ * tests without a mock) this is a safe no-op.
+ */
+export async function subscribeToFileDropApi(
+  onEvent: (event: FileDropEvent) => void
+): Promise<() => void> {
+  const handler = mockHandlers.get('subscribe_to_file_drop')
+  if (handler) {
+    const unsubscribe = await handler({ onEvent })
+    return typeof unsubscribe === 'function' ? (unsubscribe as () => void) : () => {}
+  }
+
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    try {
+      const { getCurrentWebview } = await import('@tauri-apps/api/webview')
+      return await getCurrentWebview().onDragDropEvent((event) => {
+        const payload = event.payload
+        if (payload.type === 'drop') {
+          onEvent({ type: 'drop', paths: payload.paths })
+          return
+        }
+        onEvent({
+          type: payload.type,
+          paths: 'paths' in payload ? payload.paths : [],
+        })
+      })
+    } catch (error) {
+      console.warn('Native drag-and-drop listener failed:', error)
+    }
+  }
+
+  return () => {}
+}
+
 // Typed backend API services
 export async function getAppSettingsApi(): Promise<AppSettings> {
   return await invokeCommand<AppSettings>('get_app_settings')
@@ -140,6 +184,36 @@ export async function resetDimensionCategoriesApi(
   return await invokeCommand<DimensionCategory[]>('reset_dimension_categories', {
     dimension,
   })
+}
+
+export async function completeOnboardingApi(payload: {
+  settings: AppSettings
+  statuses: DimensionCategory[]
+  priorities: DimensionCategory[]
+  sources: DimensionCategory[]
+  mediums: DimensionCategory[]
+}): Promise<void> {
+  if (mockHandlers.has('complete_onboarding')) {
+    await invokeCommand<void>('complete_onboarding', payload)
+    return
+  }
+
+  if (
+    typeof window !== 'undefined' &&
+    '__TAURI_INTERNALS__' in window &&
+    mockHandlers.size === 0
+  ) {
+    await invokeCommand<void>('complete_onboarding', payload)
+    return
+  }
+
+  await Promise.all([
+    saveDimensionCategoriesApi('status', payload.statuses),
+    saveDimensionCategoriesApi('priority', payload.priorities),
+    saveDimensionCategoriesApi('source', payload.sources),
+    saveDimensionCategoriesApi('medium', payload.mediums),
+  ])
+  await saveAppSettingsApi(payload.settings)
 }
 
 export async function validateCsvFileApi(path: string): Promise<CsvFileMetadata> {
@@ -212,4 +286,19 @@ export async function cleanMissingSourcesApi(): Promise<number> {
 
 export async function clearSourceLibraryApi(): Promise<void> {
   return await invokeCommand<void>('clear_source_library')
+}
+
+// Report export APIs
+export async function exportReportApi(
+  input: ExportReportInput
+): Promise<ExportReportResult> {
+  return await invokeCommand<ExportReportResult>('export_report', { ...input })
+}
+
+export async function openReportFileApi(path: string): Promise<void> {
+  await invokeCommand<void>('open_report_file', { path })
+}
+
+export async function revealReportInFolderApi(path: string): Promise<void> {
+  await invokeCommand<void>('reveal_report_in_folder', { path })
 }

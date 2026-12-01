@@ -1,20 +1,26 @@
 import React, { useState } from 'react'
-import { Folder, FolderCheck, Download, AlertTriangle, ArrowUpRight } from 'lucide-react'
+import { Folder, FolderCheck, AlertTriangle, ArrowUpRight, RotateCcw } from 'lucide-react'
 import { pickFolderDialog, validateExportFolderApi } from '../../../lib/tauri'
+import { isCustomExportPath } from '../../../lib/paths'
 import { Button } from '../../../components/ui/button'
 import { Badge } from '../../../components/ui/badge'
 
 interface StepExportFolderProps {
   exportPath: string
+  suggestedExportPath: string
   onSelectPath: (path: string) => void
 }
 
 export const StepExportFolder: React.FC<StepExportFolderProps> = ({
   exportPath,
+  suggestedExportPath,
   onSelectPath,
 }) => {
   const [error, setError] = useState<string | null>(null)
   const [picking, setPicking] = useState(false)
+  const [resetting, setResetting] = useState(false)
+
+  const canReset = isCustomExportPath(exportPath, suggestedExportPath)
 
   const handleBrowse = async () => {
     setPicking(true)
@@ -38,6 +44,25 @@ export const StepExportFolder: React.FC<StepExportFolderProps> = ({
     }
   }
 
+  const handleReset = async () => {
+    if (!suggestedExportPath) return
+
+    setResetting(true)
+    setError(null)
+    try {
+      await validateExportFolderApi(suggestedExportPath)
+      onSelectPath(suggestedExportPath)
+    } catch (err) {
+      setError(
+        typeof err === 'string'
+          ? err
+          : 'No se pudo restablecer la carpeta predeterminada. Revisa que exista y permita escribir archivos.'
+      )
+    } finally {
+      setResetting(false)
+    }
+  }
+
   return (
     <div className="mx-auto max-w-2xl space-y-6">
       <div>
@@ -48,7 +73,7 @@ export const StepExportFolder: React.FC<StepExportFolderProps> = ({
           Define tu carpeta de exportación predeterminada
         </h2>
         <p className="mt-1 max-w-lg text-xs leading-5 text-ink-500">
-          Todos los libros de Excel generados se guardarán automáticamente en este directorio. Podrás
+          Todos los reportes generados se guardarán automáticamente en este directorio. Podrás
           cambiarlo en cualquier momento desde Configuración.
         </p>
       </div>
@@ -56,16 +81,16 @@ export const StepExportFolder: React.FC<StepExportFolderProps> = ({
       <div className="space-y-4 rounded-xl border border-line bg-paper/50 p-5">
         <div className="flex items-start gap-2.5">
           <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-surface text-signal-700">
-            <Download className="size-3.5" />
+            <Folder className="size-3.5" />
           </span>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <p className="text-xs font-medium text-ink-700">Sugerencia del sistema</p>
-              <Badge tone="neutral">Descargas</Badge>
+              <Badge tone="neutral">Documentos</Badge>
             </div>
             <p className="mt-0.5 text-[11px] leading-4 text-ink-500">
-              Se propone la carpeta de Descargas de tu equipo con una subcarpeta «Reportes CRM». No
-              tienes que escribir ninguna ruta.
+              Se propone la carpeta de Documentos de tu equipo. No tienes que escribir ninguna
+              ruta.
             </p>
           </div>
         </div>
@@ -79,10 +104,29 @@ export const StepExportFolder: React.FC<StepExportFolderProps> = ({
                 {exportPath || 'Elige una carpeta para continuar'}
               </span>
             </div>
-            <Button variant="secondary" onClick={handleBrowse} disabled={picking} className="shrink-0">
-              <Folder />
-              {picking ? 'Abriendo…' : 'Explorar carpeta'}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                onClick={handleBrowse}
+                disabled={picking || resetting}
+                className="shrink-0"
+              >
+                <Folder />
+                {picking ? 'Abriendo…' : 'Seleccionar carpeta'}
+              </Button>
+              {canReset && (
+                <Button
+                  variant="ghost"
+                  onClick={handleReset}
+                  disabled={picking || resetting}
+                  className="shrink-0"
+                  title={`Volver a ${suggestedExportPath}`}
+                >
+                  <RotateCcw />
+                  {resetting ? 'Restableciendo…' : 'Restablecer ruta'}
+                </Button>
+              )}
+            </div>
           </div>
         </div>
 

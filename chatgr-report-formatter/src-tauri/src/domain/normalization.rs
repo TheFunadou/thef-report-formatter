@@ -1,5 +1,5 @@
-use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 /// Collapses surrounding and repeated whitespace without altering the value's case.
 pub fn normalize_display(value: &str) -> String {
@@ -19,6 +19,17 @@ pub fn normalize_key(value: &str) -> String {
         .collect()
 }
 
+/// Comparison key for CSV headers.
+///
+/// Header exports vary in case, accents and separators. This helper makes
+/// `Valor_Estimado`, `valor estimado` and `VALOR-ESTIMADO` equivalent while
+/// keeping the original header untouched for the RAW sheet.
+pub fn normalize_header(value: &str) -> String {
+    let without_bom = value.trim().trim_start_matches('\u{feff}');
+    let with_spaces = without_bom.replace(['_', '-'], " ");
+    normalize_key(&with_spaces)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -35,5 +46,14 @@ mod tests {
     fn normalize_display_keeps_case_but_collapses_spaces() {
         assert_eq!(normalize_display("  Juan   Pérez "), "Juan Pérez");
         assert_eq!(normalize_display("\t\n"), "");
+    }
+
+    #[test]
+    fn normalize_header_handles_separators_and_accents() {
+        assert_eq!(normalize_header(" Valor_Estimado "), "valor estimado");
+        assert_eq!(normalize_header("VALOR-ESTIMADO"), "valor estimado");
+        assert_eq!(normalize_header("Teléfono"), "telefono");
+        assert_eq!(normalize_header("\u{feff}Estatus"), "estatus");
+        assert_eq!(normalize_header(" \u{feff}Estatus "), "estatus");
     }
 }

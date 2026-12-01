@@ -1,9 +1,11 @@
 export type InvalidDatePolicy = 'keep' | 'exclude'
+export type DateFormat = 'auto' | 'iso' | 'dmy' | 'mdy'
 
 export interface DateFilterRule {
   column: string
   startDate?: string
   endDate?: string
+  dateFormat?: DateFormat
 }
 
 export interface DeduplicationRule {
@@ -46,11 +48,23 @@ export interface CleaningSummary {
 }
 
 export const DEFAULT_CLEANING_RULES: CleaningRules = {
+  excludeEmptyRows: false,
+  excludeInvalidRows: false,
+  excludedStatuses: [],
+  normalizeWhitespace: false,
+  invalidDatePolicy: 'keep',
+}
+
+/**
+ * Sensible starting point offered from the UI, but never applied silently.
+ * The user must explicitly choose it and then simulate/apply.
+ */
+export const RECOMMENDED_CLEANING_RULES: CleaningRules = {
+  ...DEFAULT_CLEANING_RULES,
   excludeEmptyRows: true,
   excludeInvalidRows: true,
-  excludedStatuses: [],
   normalizeWhitespace: true,
-  invalidDatePolicy: 'keep',
+  excludedStatuses: [],
 }
 
 export function countActiveCleaningRules(rules: CleaningRules): number {

@@ -1,0 +1,16 @@
+# Local OpenCode session exports
+session-*.json
+
+# Local databases and generated data
+*.db
+*.db-shm
+*.db-wal
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+
+./src-tauri/target
+dist/
+build/
+node_modules/

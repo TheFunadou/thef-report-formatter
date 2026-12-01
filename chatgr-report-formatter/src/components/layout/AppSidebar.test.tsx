@@ -10,6 +10,8 @@ describe('AppSidebar', () => {
         onSelectSection={vi.fn()}
         isCollapsed={false}
         onToggleCollapse={vi.fn()}
+        theme="light"
+        onToggleTheme={vi.fn()}
       />
     )
 
@@ -28,6 +30,8 @@ describe('AppSidebar', () => {
         onSelectSection={handleSelect}
         isCollapsed={false}
         onToggleCollapse={vi.fn()}
+        theme="light"
+        onToggleTheme={vi.fn()}
       />
     )
 
@@ -43,10 +47,47 @@ describe('AppSidebar', () => {
         onSelectSection={vi.fn()}
         isCollapsed={false}
         onToggleCollapse={handleToggle}
+        theme="light"
+        onToggleTheme={vi.fn()}
       />
     )
 
     fireEvent.click(screen.getByRole('button', { name: /Colapsar barra lateral/i }))
     expect(handleToggle).toHaveBeenCalledTimes(1)
+  })
+
+  it('exposes an accessible theme toggle', () => {
+    const handleToggleTheme = vi.fn()
+    render(
+      <AppSidebar
+        activeSection="home"
+        onSelectSection={vi.fn()}
+        isCollapsed={false}
+        onToggleCollapse={vi.fn()}
+        theme="light"
+        onToggleTheme={handleToggleTheme}
+      />
+    )
+
+    const toggle = screen.getByRole('button', { name: /Cambiar a modo oscuro/i })
+    expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(toggle)
+    expect(handleToggleTheme).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the theme toggle when the sidebar is collapsed', () => {
+    render(
+      <AppSidebar
+        activeSection="home"
+        onSelectSection={vi.fn()}
+        isCollapsed
+        onToggleCollapse={vi.fn()}
+        theme="dark"
+        onToggleTheme={vi.fn()}
+      />
+    )
+
+    const toggle = screen.getByRole('button', { name: /Cambiar a modo claro/i })
+    expect(toggle).toHaveAttribute('aria-pressed', 'true')
   })
 })

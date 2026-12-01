@@ -6,8 +6,11 @@ import {
   ChevronLeft,
   ChevronRight,
   ShieldCheck,
+  X,
 } from 'lucide-react'
 import { cn } from '../../lib/utils'
+import type { Theme } from '../../lib/theme'
+import { ThemeToggle } from './ThemeToggle'
 
 export type NavSection = 'home' | 'files' | 'settings'
 
@@ -16,6 +19,10 @@ interface AppSidebarProps {
   onSelectSection: (section: NavSection) => void
   isCollapsed: boolean
   onToggleCollapse: () => void
+  isMobileOpen?: boolean
+  onCloseMobile?: () => void
+  theme: Theme
+  onToggleTheme: () => void
 }
 
 export const AppSidebar: React.FC<AppSidebarProps> = ({
@@ -23,6 +30,10 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
   onSelectSection,
   isCollapsed,
   onToggleCollapse,
+  isMobileOpen = false,
+  onCloseMobile,
+  theme,
+  onToggleTheme,
 }) => {
   const navItems = [
     {
@@ -46,43 +57,63 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
   ]
 
   return (
-    <aside
-      className={cn(
-        'relative flex shrink-0 flex-col bg-ink-950 text-white transition-[width] duration-200 select-none',
-        isCollapsed ? 'w-[68px]' : 'w-60'
+    <>
+      {isMobileOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-black/50 md:hidden"
+          onClick={onCloseMobile}
+          aria-hidden="true"
+        />
       )}
-      aria-label="Navegación principal"
-    >
-      <div className="hairline-grid absolute inset-0 opacity-60" aria-hidden="true" />
-
-      {/* Brand */}
-      <div className="relative flex h-16 items-center gap-2.5 border-b border-white/[0.08] px-4">
-        <div className="flex size-8 shrink-0 items-center justify-center rounded-md bg-signal-500 text-white shadow-[0_1px_0_rgb(255_255_255/0.2)_inset]">
-          <FileSpreadsheet className="size-[18px]" strokeWidth={1.9} />
-        </div>
-
-        {!isCollapsed && (
-          <div className="flex min-w-0 flex-col">
-            <span className="truncate text-[13px] font-semibold tracking-[-0.01em] text-white">
-              Reportes CRM
-            </span>
-            <span className="truncate text-[11px] text-white/45">Excel local</span>
-          </div>
+      <aside
+        className={cn(
+          'fixed inset-y-0 left-0 z-40 flex shrink-0 flex-col bg-ink-950 text-white transition-all duration-200 select-none md:relative md:z-auto md:translate-x-0',
+          isMobileOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0',
+          isCollapsed ? 'w-60 md:w-[68px]' : 'w-60'
         )}
+        aria-label="Navegación principal"
+      >
+        <div className="hairline-grid absolute inset-0 opacity-60" aria-hidden="true" />
 
-        <button
-          type="button"
-          onClick={onToggleCollapse}
-          className={cn(
-            'ml-auto flex size-7 items-center justify-center rounded-md text-white/40 transition-colors hover:bg-white/[0.08] hover:text-white',
-            isCollapsed && 'hidden'
+        {/* Brand */}
+        <div className="relative flex h-16 items-center gap-2.5 border-b border-white/[0.08] px-4">
+          <div className="flex size-8 shrink-0 items-center justify-center rounded-md bg-signal-500 text-white shadow-[0_1px_0_rgb(255_255_255/0.2)_inset]">
+            <FileSpreadsheet className="size-[18px]" strokeWidth={1.9} />
+          </div>
+
+          {(!isCollapsed || isMobileOpen) && (
+            <div className={cn('flex min-w-0 flex-col', isCollapsed && 'md:hidden')}>
+              <span className="truncate text-[13px] font-semibold tracking-[-0.01em] text-white">
+                Reportes CRM
+              </span>
+              <span className="truncate text-[11px] text-white/45">Excel local</span>
+            </div>
           )}
-          title="Colapsar barra lateral"
-          aria-label="Colapsar barra lateral"
-        >
-          <ChevronLeft className="size-4" />
-        </button>
-      </div>
+
+          {onCloseMobile && (
+            <button
+              type="button"
+              onClick={onCloseMobile}
+              className="ml-auto flex size-7 items-center justify-center rounded-md text-white/60 transition-colors hover:bg-white/[0.08] hover:text-white md:hidden"
+              aria-label="Cerrar menú"
+            >
+              <X className="size-4" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            className={cn(
+              'ml-auto hidden size-7 items-center justify-center rounded-md text-white/40 transition-colors hover:bg-white/[0.08] hover:text-white md:flex',
+              isCollapsed && 'md:hidden'
+            )}
+            title="Colapsar barra lateral"
+            aria-label="Colapsar barra lateral"
+          >
+            <ChevronLeft className="size-4" />
+          </button>
+        </div>
 
       {/* Navigation */}
       <nav className="relative flex-1 space-y-0.5 p-2.5">
@@ -150,6 +181,16 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
         </div>
       )}
 
+      {/* Theme */}
+      <div className="relative border-t border-white/[0.08] p-2.5">
+        <ThemeToggle
+          theme={theme}
+          onToggle={onToggleTheme}
+          variant="sidebar"
+          collapsed={isCollapsed}
+        />
+      </div>
+
       {/* Offline note */}
       <div className="relative border-t border-white/[0.08] p-3">
         {isCollapsed ? (
@@ -169,5 +210,6 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
         )}
       </div>
     </aside>
+    </>
   )
 }

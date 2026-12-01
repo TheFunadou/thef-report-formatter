@@ -104,6 +104,49 @@ describe('CsvPreviewModal', () => {
     })
   })
 
+  it('paginates with the 10/15/20/30/50/100/Todos page sizes', async () => {
+    registerMockCommand('get_csv_preview', () => ({
+      path: 'C:/Datos/leads.csv',
+      fileName: 'leads.csv',
+      delimiter: ',',
+      headers: ['cliente'],
+      rows: Array.from({ length: 25 }, (_, index) => [`Cliente ${index + 1}`]),
+      totalRows: 25,
+      warnings: [],
+    }))
+
+    render(
+      <CsvPreviewModal
+        filePath="C:/Datos/leads.csv"
+        fileName="leads.csv"
+        onClose={vi.fn()}
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('Cliente 1')).toBeInTheDocument()
+    })
+
+    expect(screen.getByText('Cliente 10')).toBeInTheDocument()
+    expect(screen.queryByText('Cliente 11')).not.toBeInTheDocument()
+    expect(screen.getByText(/Página 1 de 3/i)).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText(/Filas por página/i), {
+      target: { value: '15' },
+    })
+
+    expect(screen.getByText('Cliente 15')).toBeInTheDocument()
+    expect(screen.queryByText('Cliente 16')).not.toBeInTheDocument()
+    expect(screen.getByText(/Página 1 de 2/i)).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText(/Filas por página/i), {
+      target: { value: 'all' },
+    })
+
+    expect(screen.getByText('Cliente 25')).toBeInTheDocument()
+    expect(screen.getByText(/Página 1 de 1/i)).toBeInTheDocument()
+  })
+
   it('calls onClose when close button is clicked', async () => {
     const handleClose = vi.fn()
 

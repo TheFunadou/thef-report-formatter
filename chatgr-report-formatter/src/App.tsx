@@ -13,6 +13,7 @@ import { LibraryScreen } from './features/library/components/LibraryScreen'
 import { SettingsScreen } from './features/settings/components/SettingsScreen'
 import type { NavSection } from './components/layout/AppSidebar'
 import {
+  completeOnboardingApi,
   getAppSettingsApi,
   saveAppSettingsApi,
   getSuggestedExportFolderApi,
@@ -20,6 +21,7 @@ import {
   saveDimensionCategoriesApi,
   resetDimensionCategoriesApi,
 } from './lib/tauri'
+import { applyTheme, readCachedTheme, toggleTheme, type Theme } from './lib/theme'
 
 export function App() {
   const [loading, setLoading] = useState(true)
@@ -32,19 +34,25 @@ export function App() {
     size: number
   } | null>(null)
   const [exportPath, setExportPath] = useState('')
+  const [suggestedExportPath, setSuggestedExportPath] = useState('')
+  const [theme, setTheme] = useState<Theme>(() => readCachedTheme())
   const [statuses, setStatuses] = useState<DimensionCategory[]>(DEFAULT_STATUS_CATEGORIES)
   const [priorities, setPriorities] = useState<DimensionCategory[]>(DEFAULT_PRIORITY_CATEGORIES)
   const [sources, setSources] = useState<DimensionCategory[]>(DEFAULT_SOURCE_CATEGORIES)
   const [mediums, setMediums] = useState<DimensionCategory[]>(DEFAULT_MEDIUM_CATEGORIES)
 
-  // Load persistent settings and categories from SQLite on initial startup
+  // Load persistent settings, categories and the OS default folder on startup.
   useEffect(() => {
     async function loadData() {
       try {
-        const settings = await getAppSettingsApi()
-        const allCategories = await getDimensionCategoriesApi()
+        const [settingsResult, categoriesResult, suggestedResult] = await Promise.allSettled([
+          getAppSettingsApi(),
+          getDimensionCategoriesApi(),
+          getSuggestedExportFolderApi(),
+        ])
 
-        if (allCategories && allCategories.length > 0) {
+        if (categoriesResult.status === 'fulfilled' && categoriesResult.value.length > 0) {
+          const allCategories = categoriesResult.value
           const s = allCategories.filter((c) => c.dimension === 'status')
           const p = allCategories.filter((c) => c.dimension === 'priority')
           const src = allCategories.filter((c) => c.dimension === 'source')
@@ -56,22 +64,19 @@ export function App() {
           if (m.length > 0) setMediums(m)
         }
 
+        const suggested = suggestedResult.status === 'fulfilled' ? suggestedResult.value : ''
+        setSuggestedExportPath(suggested)
+
+        const settings = settingsResult.status === 'fulfilled' ? settingsResult.value : null
         if (settings) {
-          if (settings.defaultExportPath) {
-            setExportPath(settings.defaultExportPath)
-          } else {
-            const suggested = await getSuggestedExportFolderApi().catch(() => '')
-            setExportPath(suggested)
-          }
+          setExportPath(settings.defaultExportPath || suggested)
           setHasCompletedOnboarding(settings.onboardingCompleted)
-        }
-      } catch {
-        // Fallback to defaults when running in web or test without mock
-        try {
-          const suggested = await getSuggestedExportFolderApi()
+          const loadedTheme: Theme = settings.theme === 'dark' ? 'dark' : 'light'
+          setTheme(loadedTheme)
+          applyTheme(loadedTheme)
+        } else {
           setExportPath(suggested)
-        } catch {
-          // ignore
+          applyTheme(readCachedTheme())
         }
       } finally {
         setLoading(false)
@@ -88,6 +93,24 @@ export function App() {
     sources: DimensionCategory[]
     mediums: DimensionCategory[]
   }) => {
+    if (!config.exportPath.trim()) {
+      throw new Error(
+        'Selecciona una carpeta de exportación válida antes de terminar la configuración.'
+      )
+    }
+
+    await completeOnboardingApi({
+      settings: {
+        defaultExportPath: config.exportPath,
+        onboardingCompleted: true,
+        theme,
+      },
+      statuses: config.statuses,
+      priorities: config.priorities,
+      sources: config.sources,
+      mediums: config.mediums,
+    })
+
     setExportPath(config.exportPath)
     setStatuses(config.statuses)
     setPriorities(config.priorities)
@@ -95,20 +118,32 @@ export function App() {
     setMediums(config.mediums)
     setHasCompletedOnboarding(true)
     setActiveSection('home')
+  }
 
-    // Persist to SQLite
-    try {
-      await saveAppSettingsApi({
-        defaultExportPath: config.exportPath,
-        onboardingCompleted: true,
-      })
-      await saveDimensionCategoriesApi('status', config.statuses)
-      await saveDimensionCategoriesApi('priority', config.priorities)
-      await saveDimensionCategoriesApi('source', config.sources)
-      await saveDimensionCategoriesApi('medium', config.mediums)
-    } catch (err) {
-      console.warn('Failed to persist onboarding to SQLite:', err)
-    }
+  const handleToggleTheme = () => {
+    const next = toggleTheme(theme)
+    setTheme(next)
+    applyTheme(next)
+    void saveAppSettingsApi({
+      defaultExportPath: exportPath,
+      onboardingCompleted: hasCompletedOnboarding,
+      theme: next,
+    }).catch((error) => {
+      console.warn('Failed to save theme to SQLite:', error)
+    })
+  }
+
+  const handleUpdateTheme = (next: Theme) => {
+    if (next === theme) return
+    setTheme(next)
+    applyTheme(next)
+    void saveAppSettingsApi({
+      defaultExportPath: exportPath,
+      onboardingCompleted: hasCompletedOnboarding,
+      theme: next,
+    }).catch((error) => {
+      console.warn('Failed to save theme to SQLite:', error)
+    })
   }
 
   const handleUpdateExportPath = async (newPath: string) => {
@@ -117,6 +152,7 @@ export function App() {
       await saveAppSettingsApi({
         defaultExportPath: newPath,
         onboardingCompleted: hasCompletedOnboarding,
+        theme,
       })
     } catch (err) {
       console.warn('Failed to save export path to SQLite:', err)
@@ -195,7 +231,10 @@ export function App() {
     return (
       <OnboardingWizard
         initialExportPath={exportPath}
+        suggestedExportPath={suggestedExportPath}
         onComplete={handleCompleteOnboarding}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
       />
     )
   }
@@ -206,12 +245,16 @@ export function App() {
       activeSection={activeSection}
       onSelectSection={setActiveSection}
       exportPath={exportPath}
+      theme={theme}
+      onToggleTheme={handleToggleTheme}
     >
       {activeSection === 'home' && (
         <HomeScreen
           exportPath={exportPath}
           onOpenSettings={() => setActiveSection('settings')}
+          onOpenLibrary={() => setActiveSection('files')}
           initialFile={loadedFileFromLibrary}
+          onInitialFileConsumed={() => setLoadedFileFromLibrary(null)}
           statuses={statuses}
         />
       )}
@@ -228,6 +271,9 @@ export function App() {
       {activeSection === 'settings' && (
         <SettingsScreen
           exportPath={exportPath}
+          suggestedExportPath={suggestedExportPath}
+          theme={theme}
+          onUpdateTheme={handleUpdateTheme}
           onUpdateExportPath={handleUpdateExportPath}
           statuses={statuses}
           onUpdateStatuses={handleUpdateStatuses}

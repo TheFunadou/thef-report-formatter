@@ -1,10 +1,26 @@
 <!doctype html>
-<html lang="en">
+<html lang="es-MX">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>chatgr-report-formatter</title>
+    <meta
+      name="description"
+      content="Aplicación de escritorio offline para generar reportes comerciales desde exportaciones CSV de CRM."
+    />
+    <meta name="author" content="thefunadou" />
+    <title>Reportes CRM</title>
+    <script>
+      // Applies the cached theme before the first paint to avoid a flash.
+      try {
+        var cachedTheme = localStorage.getItem('chatgr-theme')
+        var initialTheme = cachedTheme === 'dark' ? 'dark' : 'light'
+        document.documentElement.dataset.theme = initialTheme
+        document.documentElement.style.colorScheme = initialTheme
+      } catch (error) {
+        document.documentElement.dataset.theme = 'light'
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

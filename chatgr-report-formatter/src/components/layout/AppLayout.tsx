@@ -1,11 +1,14 @@
 import React, { useState } from 'react'
 import { AppSidebar, type NavSection } from './AppSidebar'
-import { FolderCheck } from 'lucide-react'
+import { FolderCheck, Menu } from 'lucide-react'
+import type { Theme } from '../../lib/theme'
 
 interface AppLayoutProps {
   activeSection: NavSection
   onSelectSection: (section: NavSection) => void
   exportPath: string
+  theme: Theme
+  onToggleTheme: () => void
   children: React.ReactNode
 }
 
@@ -28,30 +31,52 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
   activeSection,
   onSelectSection,
   exportPath,
+  theme,
+  onToggleTheme,
   children,
 }) => {
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false)
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false)
   const currentInfo = sectionTitles[activeSection]
 
+  const handleSelectSection = (section: NavSection) => {
+    onSelectSection(section)
+    setIsMobileMenuOpen(false)
+  }
+
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-paper font-sans text-ink-900">
+    <div className="flex h-screen w-full overflow-hidden bg-paper font-sans text-ink-900">
       <AppSidebar
         activeSection={activeSection}
-        onSelectSection={onSelectSection}
+        onSelectSection={handleSelectSection}
         isCollapsed={isSidebarCollapsed}
         onToggleCollapse={() => setIsSidebarCollapsed((prev) => !prev)}
+        isMobileOpen={isMobileMenuOpen}
+        onCloseMobile={() => setIsMobileMenuOpen(false)}
+        theme={theme}
+        onToggleTheme={onToggleTheme}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex h-16 shrink-0 items-center justify-between gap-6 border-b border-line bg-surface px-7">
-          <div className="min-w-0">
-            <h1 className="truncate text-[15px] font-semibold tracking-[-0.01em] text-ink-900">
-              {currentInfo.title}
-            </h1>
-            <p className="truncate text-xs text-ink-500">{currentInfo.subtitle}</p>
+        <header className="flex h-16 shrink-0 items-center justify-between gap-3 border-b border-line bg-surface px-4 sm:gap-6 sm:px-6 lg:px-7">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setIsMobileMenuOpen(true)}
+              className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-line bg-paper text-ink-700 transition-colors hover:bg-surface md:hidden"
+              aria-label="Abrir menú de navegación"
+            >
+              <Menu className="size-4" />
+            </button>
+            <div className="min-w-0">
+              <h1 className="truncate text-[15px] font-semibold tracking-[-0.01em] text-ink-900">
+                {currentInfo.title}
+              </h1>
+              <p className="truncate text-xs text-ink-500">{currentInfo.subtitle}</p>
+            </div>
           </div>
 
-          <div className="flex max-w-[46%] items-center gap-2.5 rounded-lg border border-line bg-paper px-3 py-1.5">
+          <div className="hidden max-w-[46%] items-center gap-2.5 rounded-lg border border-line bg-paper px-3 py-1.5 sm:flex">
             <FolderCheck className="size-4 shrink-0 text-signal-600" strokeWidth={1.8} />
             <div className="min-w-0">
               <p className="text-[10px] font-medium leading-3 text-ink-500">Guardando en</p>
@@ -66,7 +91,9 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
         </header>
 
         <main className="flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-6xl px-7 py-7">{children}</div>
+          <div className="mx-auto w-full max-w-6xl px-4 py-5 sm:px-6 sm:py-6 lg:px-7 lg:py-7">
+            {children}
+          </div>
         </main>
       </div>
     </div>

@@ -7,8 +7,10 @@ use commands::csv::{apply_cleaning_rules, get_csv_preview, validate_csv_file};
 use commands::dimensions::{
     get_dimension_categories, reset_dimension_categories, save_dimension_categories,
 };
+use commands::reports::{analyze_csv, export_report, open_report_file, reveal_report_in_folder};
 use commands::settings::{
-    get_app_settings, get_suggested_export_folder, save_app_settings, validate_export_folder,
+    complete_onboarding, get_app_settings, get_suggested_export_folder, save_app_settings,
+    validate_export_folder,
 };
 use commands::source_files::{
     clean_missing_sources, clear_source_library, delete_source_file, list_source_files,
@@ -24,6 +26,7 @@ use tauri::Manager;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -43,15 +46,14 @@ pub fn run() {
             let db_path = app_data_dir.join("reports_crm.db");
 
             let db = Database::new(db_path).expect("Failed to initialize SQLite database");
-            app.manage(AppState {
-                db: Mutex::new(db),
-            });
+            app.manage(AppState { db: Mutex::new(db) });
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_app_settings,
             save_app_settings,
+            complete_onboarding,
             get_suggested_export_folder,
             validate_export_folder,
             get_dimension_categories,
@@ -60,6 +62,10 @@ pub fn run() {
             validate_csv_file,
             get_csv_preview,
             apply_cleaning_rules,
+            analyze_csv,
+            export_report,
+            open_report_file,
+            reveal_report_in_folder,
             register_source_file,
             list_source_files,
             update_source_alias,

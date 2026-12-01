@@ -32,6 +32,21 @@ const DELIMITER_LABELS: Record<string, string> = {
   '|': 'Barra (|)',
 }
 
+const SAMPLE_LIMIT = 1000
+const DEFAULT_PAGE_SIZE = 10
+
+type PageSize = number | 'all'
+
+const PAGE_SIZE_OPTIONS: Array<{ value: PageSize; label: string }> = [
+  { value: 10, label: '10 (predeterminado)' },
+  { value: 15, label: '15' },
+  { value: 20, label: '20' },
+  { value: 30, label: '30' },
+  { value: 50, label: '50' },
+  { value: 100, label: '100' },
+  { value: 'all', label: 'Todos' },
+]
+
 export const CsvPreviewModal: React.FC<CsvPreviewModalProps> = ({
   filePath,
   fileName,
@@ -42,13 +57,13 @@ export const CsvPreviewModal: React.FC<CsvPreviewModalProps> = ({
   const [previewData, setPreviewData] = useState<CsvPreviewData | null>(null)
   const [currentDelimiter, setCurrentDelimiter] = useState<string | undefined>(undefined)
   const [page, setPage] = useState(1)
-  const pageSize = 10
+  const [pageSize, setPageSize] = useState<PageSize>(DEFAULT_PAGE_SIZE)
 
   const loadPreview = async (delimiter?: string) => {
     setLoading(true)
     setError(null)
     try {
-      const data = await getCsvPreviewApi(filePath, delimiter, 100)
+      const data = await getCsvPreviewApi(filePath, delimiter, SAMPLE_LIMIT)
       setPreviewData(data)
       setCurrentDelimiter(data.delimiter)
       setPage(1)
@@ -72,8 +87,14 @@ export const CsvPreviewModal: React.FC<CsvPreviewModalProps> = ({
   }, [filePath])
 
   const rows = previewData?.rows ?? []
-  const totalPages = Math.max(1, Math.ceil(rows.length / pageSize))
-  const paginatedRows = rows.slice((page - 1) * pageSize, page * pageSize)
+  const effectivePageSize =
+    pageSize === 'all' ? Math.max(rows.length, 1) : pageSize
+  const totalPages = Math.max(1, Math.ceil(rows.length / effectivePageSize))
+  const currentPage = Math.min(page, totalPages)
+  const paginatedRows =
+    pageSize === 'all'
+      ? rows
+      : rows.slice((currentPage - 1) * effectivePageSize, currentPage * effectivePageSize)
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -90,7 +111,7 @@ export const CsvPreviewModal: React.FC<CsvPreviewModalProps> = ({
               </DialogTitle>
               <DialogDescription className="mt-0.5">
                 {previewData
-                  ? `${previewData.totalRows} filas detectadas en total (mostrando muestra de ${rows.length})`
+                  ? `${previewData.totalRows} filas detectadas en total · muestra de ${rows.length} (máximo ${SAMPLE_LIMIT})`
                   : 'Cargando archivo…'}
               </DialogDescription>
             </div>
@@ -191,7 +212,7 @@ export const CsvPreviewModal: React.FC<CsvPreviewModalProps> = ({
                   </thead>
                   <tbody className="divide-y divide-line">
                     {paginatedRows.map((row, rowIndex) => {
-                      const rowNumber = (page - 1) * pageSize + rowIndex + 1
+                      const rowNumber = (currentPage - 1) * effectivePageSize + rowIndex + 1
                       return (
                         <tr key={rowIndex} className="transition-colors hover:bg-paper/50">
                           <td className="select-none bg-paper/30 px-3 py-1.5 text-center font-mono text-[10px] text-ink-500">
@@ -229,16 +250,37 @@ export const CsvPreviewModal: React.FC<CsvPreviewModalProps> = ({
           )}
         </div>
 
-        <footer className="flex items-center justify-between border-t border-line bg-surface px-5 py-3 text-[11px] text-ink-500">
+        <footer className="flex flex-col gap-3 border-t border-line bg-surface px-5 py-3 text-[11px] text-ink-500 sm:flex-row sm:items-center sm:justify-between">
           <span className="tnum">
-            Página {page} de {totalPages} ({rows.length} filas en muestra)
+            Página {currentPage} de {totalPages} · {rows.length} de {previewData?.totalRows ?? 0}{' '}
+            filas en muestra
           </span>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="preview-page-size" className="font-medium text-ink-600">
+              Filas por página
+            </label>
+            <select
+              id="preview-page-size"
+              value={pageSize}
+              onChange={(event) => {
+                const value = event.target.value
+                setPageSize(value === 'all' ? 'all' : Number(value))
+                setPage(1)
+              }}
+              className="h-8 rounded-md border border-line bg-surface px-2 text-[11px] font-medium text-ink-700 outline-none transition-colors focus:border-signal-500"
+            >
+              {PAGE_SIZE_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+
             <Button
               variant="secondary"
               size="sm"
-              disabled={page <= 1}
+              disabled={currentPage <= 1}
               onClick={() => setPage((current) => Math.max(1, current - 1))}
             >
               <ChevronLeft />
@@ -247,7 +289,7 @@ export const CsvPreviewModal: React.FC<CsvPreviewModalProps> = ({
             <Button
               variant="secondary"
               size="sm"
-              disabled={page >= totalPages}
+              disabled={currentPage >= totalPages}
               onClick={() => setPage((current) => Math.min(totalPages, current + 1))}
             >
               Siguiente

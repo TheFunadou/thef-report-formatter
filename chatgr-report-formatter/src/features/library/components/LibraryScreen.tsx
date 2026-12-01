@@ -187,7 +187,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ onLoadFileToHome }
         message: 'Referencia eliminada. El CSV original no se modificó.',
       })
       await loadFiles(searchQuery)
-    } catch (err) {
+    } catch {
       setFeedback({
         tone: 'error',
         message: 'No se pudo eliminar la referencia del catálogo.',
@@ -207,7 +207,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ onLoadFileToHome }
             : 'No había referencias huérfanas.',
       })
       await loadFiles(searchQuery)
-    } catch (err) {
+    } catch {
       setFeedback({ tone: 'error', message: 'No se pudieron limpiar las referencias.' })
     }
   }
@@ -218,7 +218,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ onLoadFileToHome }
       setConfirmClearAll(false)
       setFeedback({ tone: 'success', message: 'Catálogo vaciado. Los archivos siguen en disco.' })
       await loadFiles()
-    } catch (err) {
+    } catch {
       setFeedback({ tone: 'error', message: 'No se pudo vaciar el catálogo.' })
     }
   }
@@ -547,7 +547,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ onLoadFileToHome }
       <ConfirmDialog
         open={confirmClearAll}
         title="Vaciar catálogo"
-        description={'Se eliminarán todas las referencias de la base de datos local.\n\nLos archivos CSV y los reportes XLSX permanecen intactos en el disco.'}
+        description={'Se eliminarán todas las referencias de la base de datos local.\n\nLos archivos CSV y los reportes generados permanecen intactos en el disco.'}
         confirmLabel="Vaciar catálogo"
         onConfirm={handleClearAll}
         onCancel={() => setConfirmClearAll(false)}

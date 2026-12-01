@@ -25,12 +25,28 @@ pub enum InvalidDatePolicy {
     Exclude,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DateFormat {
+    /// Try ISO first, then day-first and finally month-first formats.
+    #[default]
+    Auto,
+    /// Year-first formats such as `2026-11-23`.
+    Iso,
+    /// Day-first formats such as `23/11/2026`.
+    Dmy,
+    /// Month-first formats such as `11/23/2026`.
+    Mdy,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DateFilterRule {
     pub column: String,
     pub start_date: Option<String>, // "YYYY-MM-DD"
     pub end_date: Option<String>,   // "YYYY-MM-DD"
+    #[serde(default)]
+    pub date_format: DateFormat,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,8 +140,20 @@ impl CleaningEngine {
 
             let all_empty = processed_row.iter().all(|value| value.trim().is_empty());
             if all_empty {
-                excluded_by_empty += 1;
-                record_exclusion(row_number, &processed_row, "Fila vacía", &mut excluded_samples);
+                if rules.exclude_empty_rows {
+                    excluded_by_empty += 1;
+                    record_exclusion(
+                        row_number,
+                        &processed_row,
+                        "Fila vacía",
+                        &mut excluded_samples,
+                    );
+                    continue;
+                }
+
+                // Empty rows are a distinct category: when the rule is disabled
+                // they are preserved even if the incomplete-row rule is active.
+                stage1.push((row_number, processed_row));
                 continue;
             }
 
@@ -167,11 +195,11 @@ impl CleaningEngine {
                 ));
             }
 
-            let start = date_rule
+            let mut start = date_rule
                 .start_date
                 .as_ref()
                 .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok());
-            let end = date_rule
+            let mut end = date_rule
                 .end_date
                 .as_ref()
                 .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok());
@@ -182,6 +210,18 @@ impl CleaningEngine {
             if date_rule.end_date.is_some() && end.is_none() {
                 warnings.push("La fecha final no es válida; se ignoró ese límite.".into());
             }
+            if let (Some(start_date), Some(end_date)) = (start, end)
+                && start_date > end_date
+            {
+                warnings.push(
+                    "La fecha inicial es posterior a la fecha final; el filtro de fechas no se aplicó."
+                        .into(),
+                );
+                start = None;
+                end = None;
+            }
+
+            let mut ambiguous_dates = 0usize;
 
             for (row_number, row) in stage1 {
                 let Some(index) = column_index else {
@@ -190,8 +230,12 @@ impl CleaningEngine {
                 };
 
                 let cell = row.get(index).map(String::as_str).unwrap_or("");
-                match parse_flexible_date(cell) {
+                match parse_date_with_format(cell, date_rule.date_format) {
                     Some(date) => {
+                        if date_rule.date_format == DateFormat::Auto && is_ambiguous_date(cell) {
+                            ambiguous_dates += 1;
+                        }
+
                         let before_start = start.is_some_and(|limit| date < limit);
                         let after_end = end.is_some_and(|limit| date > limit);
                         if before_start || after_end {
@@ -229,6 +273,13 @@ impl CleaningEngine {
                     invalid_dates, date_rule.column
                 ));
             }
+
+            if ambiguous_dates > 0 {
+                warnings.push(format!(
+                    "{} fecha(s) podrían ser ambiguas; se interpretaron como día/mes/año. Elige un formato explícito si no es correcto.",
+                    ambiguous_dates
+                ));
+            }
         } else {
             stage2 = stage1;
         }
@@ -242,10 +293,9 @@ impl CleaningEngine {
                 .map(|status| normalize_key(status))
                 .collect();
 
-            let status_index = header_index_map
-                .get("estatus")
-                .or_else(|| header_index_map.get("status"))
-                .copied();
+            let status_index = ["estatus", "status", "estado", "etapa", "situacion"]
+                .iter()
+                .find_map(|key| header_index_map.get(*key).copied());
 
             if status_index.is_none() {
                 warnings.push(
@@ -267,12 +317,7 @@ impl CleaningEngine {
 
                 if excluded_set.contains(&normalized_cell) {
                     excluded_by_status += 1;
-                    record_exclusion(
-                        row_number,
-                        &row,
-                        "Estatus excluido",
-                        &mut excluded_samples,
-                    );
+                    record_exclusion(row_number, &row, "Estatus excluido", &mut excluded_samples);
                 } else {
                     stage3.push((row_number, row));
                 }
@@ -365,11 +410,7 @@ impl CleaningEngine {
             + excluded_by_status
             + excluded_by_duplicates;
 
-        let sample_cleaned_rows = stage4
-            .iter()
-            .take(20)
-            .map(|(_, row)| row.clone())
-            .collect();
+        let sample_cleaned_rows = stage4.iter().take(20).map(|(_, row)| row.clone()).collect();
 
         let summary = CleaningSummary {
             total_rows,
@@ -394,39 +435,65 @@ impl CleaningEngine {
 
 /// Flexible parser for the common date formats found in CRM exports.
 pub fn parse_flexible_date(input: &str) -> Option<NaiveDate> {
+    parse_date_with_format(input, DateFormat::Auto)
+}
+
+/// Parse a date using an explicit format. `Auto` prefers ISO, then day-first
+/// and finally month-first, matching the usual `es-MX` interpretation.
+pub fn parse_date_with_format(input: &str, format: DateFormat) -> Option<NaiveDate> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
     }
 
     let date_part = trimmed.split_whitespace().next().unwrap_or(trimmed);
-    let date_part = date_part.trim_end_matches(|c| c == 'T' || c == 't');
+    let date_part = date_part.trim_end_matches(['T', 't']);
 
-    let formats = [
-        "%Y-%m-%d",
-        "%d/%m/%Y",
-        "%d-%m-%Y",
-        "%Y/%m/%d",
-        "%m/%d/%Y",
-        "%Y.%m.%d",
-        "%d.%m.%Y",
-        "%Y%m%d",
-    ];
+    let formats: &[&str] = match format {
+        DateFormat::Auto => &[
+            "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%m/%d/%Y", "%Y.%m.%d", "%d.%m.%Y",
+            "%Y%m%d",
+        ],
+        DateFormat::Iso => &["%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y%m%d"],
+        DateFormat::Dmy => &["%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y"],
+        DateFormat::Mdy => &["%m/%d/%Y", "%m-%d-%Y", "%m.%d.%Y"],
+    };
 
-    for format in formats {
-        if let Ok(date) = NaiveDate::parse_from_str(date_part, format) {
+    for date_format in formats {
+        if let Ok(date) = NaiveDate::parse_from_str(date_part, date_format) {
             return Some(date);
         }
     }
 
     // ISO timestamps such as 2026-11-20T14:30:00
-    if let Some(date_part) = trimmed.split('T').next() {
-        if let Ok(date) = NaiveDate::parse_from_str(date_part, "%Y-%m-%d") {
-            return Some(date);
-        }
+    if matches!(format, DateFormat::Auto | DateFormat::Iso)
+        && let Some(date_part) = trimmed.split('T').next()
+        && let Ok(date) = NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
+    {
+        return Some(date);
     }
 
     None
+}
+
+/// Detect values such as `01/02/2026` where both day-first and month-first
+/// interpretations are possible.
+fn is_ambiguous_date(input: &str) -> bool {
+    let trimmed = input.trim();
+    let date_part = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    let parts: Vec<&str> = date_part.split(['/', '-', '.']).collect();
+
+    if parts.len() != 3 {
+        return false;
+    }
+
+    let first = parts[0].parse::<u32>().ok();
+    let second = parts[1].parse::<u32>().ok();
+
+    matches!(
+        (first, second),
+        (Some(a), Some(b)) if (1..=12).contains(&a) && (1..=12).contains(&b) && a != b
+    )
 }
 
 #[cfg(test)]
@@ -445,10 +512,20 @@ mod tests {
     #[test]
     fn test_empty_rows_and_whitespace() {
         let rows = vec![
-            vec!["  Juan   Perez  ".into(), "  nuevo  ".into(), "".into(), "".into()],
+            vec![
+                "  Juan   Perez  ".into(),
+                "  nuevo  ".into(),
+                "".into(),
+                "".into(),
+            ],
             vec!["".into(), "".into(), "".into(), "".into()],
             vec!["   ".into(), "   ".into(), "   ".into(), "   ".into()],
-            vec!["Ana".into(), "compra".into(), "2026-11-20".into(), "555".into()],
+            vec![
+                "Ana".into(),
+                "compra".into(),
+                "2026-11-20".into(),
+                "555".into(),
+            ],
         ];
 
         let rules = CleaningRules {
@@ -468,9 +545,24 @@ mod tests {
     #[test]
     fn test_date_filter_range() {
         let rows = vec![
-            vec!["Octubre".into(), "nuevo".into(), "2026-10-15".into(), "".into()],
-            vec!["Noviembre".into(), "nuevo".into(), "2026-11-20".into(), "".into()],
-            vec!["Diciembre".into(), "nuevo".into(), "2026-12-05".into(), "".into()],
+            vec![
+                "Octubre".into(),
+                "nuevo".into(),
+                "2026-10-15".into(),
+                "".into(),
+            ],
+            vec![
+                "Noviembre".into(),
+                "nuevo".into(),
+                "2026-11-20".into(),
+                "".into(),
+            ],
+            vec![
+                "Diciembre".into(),
+                "nuevo".into(),
+                "2026-12-05".into(),
+                "".into(),
+            ],
         ];
 
         let rules = CleaningRules {
@@ -478,6 +570,7 @@ mod tests {
                 column: "fecha".into(),
                 start_date: Some("2026-11-01".into()),
                 end_date: Some("2026-11-30".into()),
+                date_format: DateFormat::Auto,
             }),
             ..Default::default()
         };
@@ -496,6 +589,7 @@ mod tests {
                 column: "creado_en".into(),
                 start_date: Some("2026-01-01".into()),
                 end_date: None,
+                date_format: DateFormat::Auto,
             }),
             ..Default::default()
         };
@@ -517,6 +611,7 @@ mod tests {
                 column: "fecha".into(),
                 start_date: Some("2026-01-01".into()),
                 end_date: Some("2026-12-31".into()),
+                date_format: DateFormat::Auto,
             }),
             ..Default::default()
         };
@@ -537,9 +632,24 @@ mod tests {
     #[test]
     fn test_deduplication_by_columns() {
         let rows = vec![
-            vec!["Juan".into(), "nuevo".into(), "".into(), "5500000001".into()],
-            vec!["Pedro".into(), "nuevo".into(), "".into(), "5500000002".into()],
-            vec!["Juan Duplicado".into(), "compra".into(), "".into(), "5500000001".into()],
+            vec![
+                "Juan".into(),
+                "nuevo".into(),
+                "".into(),
+                "5500000001".into(),
+            ],
+            vec![
+                "Pedro".into(),
+                "nuevo".into(),
+                "".into(),
+                "5500000002".into(),
+            ],
+            vec![
+                "Juan Duplicado".into(),
+                "compra".into(),
+                "".into(),
+                "5500000001".into(),
+            ],
         ];
 
         let rules = CleaningRules {
@@ -555,6 +665,50 @@ mod tests {
         assert_eq!(summary.kept_rows, 2);
         assert_eq!(summary.excluded_by_duplicates, 1);
         assert_eq!(cleaned[0][0], "Juan");
+    }
+
+    #[test]
+    fn test_deduplication_by_multiple_columns() {
+        let rows = vec![
+            vec!["Juan".into(), "nuevo".into(), "".into(), "111".into()],
+            vec!["Pedro".into(), "nuevo".into(), "".into(), "111".into()],
+            vec!["Juan".into(), "compra".into(), "".into(), "111".into()],
+        ];
+
+        let rules = CleaningRules {
+            deduplication: Some(DeduplicationRule {
+                columns: vec!["nombre".into(), "telefono".into()],
+                keep: "first".into(),
+                ignore_empty_keys: true,
+            }),
+            ..Default::default()
+        };
+
+        let (cleaned, summary) = CleaningEngine::process(&headers(), &rows, &rules);
+        assert_eq!(summary.kept_rows, 2);
+        assert_eq!(summary.excluded_by_duplicates, 1);
+        assert_eq!(cleaned[0][0], "Juan");
+        assert_eq!(cleaned[1][0], "Pedro");
+    }
+
+    #[test]
+    fn test_whitespace_normalization_handles_tabs_and_keeps_leading_zeros() {
+        let rows = vec![vec![
+            "\tJuan\tPérez  ".into(),
+            "  Orgánico ".into(),
+            "".into(),
+            "00123".into(),
+        ]];
+
+        let rules = CleaningRules {
+            normalize_whitespace: true,
+            ..Default::default()
+        };
+
+        let (cleaned, _) = CleaningEngine::process(&headers(), &rows, &rules);
+        assert_eq!(cleaned[0][0], "Juan Pérez");
+        assert_eq!(cleaned[0][1], "Orgánico");
+        assert_eq!(cleaned[0][3], "00123");
     }
 
     #[test]
@@ -602,7 +756,12 @@ mod tests {
     fn test_excluded_statuses() {
         let rows = vec![
             vec!["Lead 1".into(), "nuevo".into(), "".into(), "".into()],
-            vec!["Lead 2".into(), "Sin Respuesta".into(), "".into(), "".into()],
+            vec![
+                "Lead 2".into(),
+                "Sin Respuesta".into(),
+                "".into(),
+                "".into(),
+            ],
             vec!["Lead 3".into(), "compra".into(), "".into(), "".into()],
         ];
 
@@ -621,7 +780,12 @@ mod tests {
     #[test]
     fn test_excluded_statuses_accept_accented_variants() {
         let rows = vec![
-            vec!["Lead 1".into(), "en seguimiento".into(), "".into(), "".into()],
+            vec![
+                "Lead 1".into(),
+                "en seguimiento".into(),
+                "".into(),
+                "".into(),
+            ],
             vec!["Lead 2".into(), "compra".into(), "".into(), "".into()],
         ];
 
@@ -638,7 +802,12 @@ mod tests {
     fn test_invalid_rows_and_excluded_samples() {
         let rows = vec![
             vec!["Juan".into(), "nuevo".into()],
-            vec!["Pedro".into(), "nuevo".into(), "2026-01-01".into(), "555".into()],
+            vec![
+                "Pedro".into(),
+                "nuevo".into(),
+                "2026-01-01".into(),
+                "555".into(),
+            ],
         ];
 
         let rules = CleaningRules {
@@ -658,7 +827,12 @@ mod tests {
             vec!["A".into(), "nuevo".into(), "2026-11-20".into(), "1".into()],
             vec!["A".into(), "nuevo".into(), "2026-11-20".into(), "1".into()],
             vec!["".into(), "".into(), "".into(), "".into()],
-            vec!["B".into(), "sin respuesta".into(), "2020-01-01".into(), "2".into()],
+            vec![
+                "B".into(),
+                "sin respuesta".into(),
+                "2020-01-01".into(),
+                "2".into(),
+            ],
         ];
 
         let rules = CleaningRules {
@@ -666,6 +840,7 @@ mod tests {
                 column: "fecha".into(),
                 start_date: Some("2026-01-01".into()),
                 end_date: None,
+                date_format: DateFormat::Auto,
             }),
             deduplication: Some(DeduplicationRule {
                 columns: vec!["telefono".into()],
@@ -693,5 +868,198 @@ mod tests {
         assert!(parse_flexible_date("2026-11-23T10:30:00").is_some());
         assert!(parse_flexible_date("").is_none());
         assert!(parse_flexible_date("ayer").is_none());
+    }
+
+    #[test]
+    fn test_empty_rows_are_kept_when_rule_disabled() {
+        let rows = vec![
+            vec!["".into(), "".into(), "".into(), "".into()],
+            vec!["Juan".into(), "nuevo".into(), "".into(), "".into()],
+        ];
+
+        let rules = CleaningRules::default();
+        let (cleaned, summary) = CleaningEngine::process(&headers(), &rows, &rules);
+
+        assert_eq!(summary.excluded_by_empty, 0);
+        assert_eq!(summary.kept_rows, 2);
+        assert_eq!(cleaned.len(), 2);
+    }
+
+    #[test]
+    fn test_incomplete_rows_are_kept_when_rule_disabled() {
+        let rows = vec![vec!["Juan".into(), "nuevo".into()]];
+
+        let rules = CleaningRules::default();
+        let (_, summary) = CleaningEngine::process(&headers(), &rows, &rules);
+
+        assert_eq!(summary.excluded_by_invalid, 0);
+        assert_eq!(summary.kept_rows, 1);
+    }
+
+    #[test]
+    fn test_keep_last_duplicate() {
+        let rows = vec![
+            vec!["Juan".into(), "nuevo".into(), "".into(), "111".into()],
+            vec!["Pedro".into(), "nuevo".into(), "".into(), "222".into()],
+            vec!["Juan".into(), "compra".into(), "".into(), "111".into()],
+        ];
+
+        let rules = CleaningRules {
+            deduplication: Some(DeduplicationRule {
+                columns: vec!["telefono".into()],
+                keep: "last".into(),
+                ignore_empty_keys: true,
+            }),
+            ..Default::default()
+        };
+
+        let (cleaned, summary) = CleaningEngine::process(&headers(), &rows, &rules);
+        assert_eq!(summary.kept_rows, 2);
+        assert_eq!(summary.excluded_by_duplicates, 1);
+        assert_eq!(cleaned[0][0], "Pedro");
+        assert_eq!(cleaned[1][1], "compra");
+    }
+
+    #[test]
+    fn test_missing_dedup_column_warns() {
+        let rows = vec![vec!["Juan".into(), "nuevo".into(), "".into(), "".into()]];
+
+        let rules = CleaningRules {
+            deduplication: Some(DeduplicationRule {
+                columns: vec!["zona".into()],
+                keep: "first".into(),
+                ignore_empty_keys: true,
+            }),
+            ..Default::default()
+        };
+
+        let (_, summary) = CleaningEngine::process(&headers(), &rows, &rules);
+        assert_eq!(summary.kept_rows, 1);
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("zona"))
+        );
+    }
+
+    #[test]
+    fn test_explicit_date_formats() {
+        assert_eq!(
+            parse_date_with_format("01/02/2026", DateFormat::Dmy),
+            chrono::NaiveDate::from_ymd_opt(2026, 2, 1)
+        );
+        assert_eq!(
+            parse_date_with_format("01/02/2026", DateFormat::Mdy),
+            chrono::NaiveDate::from_ymd_opt(2026, 1, 2)
+        );
+        assert!(parse_date_with_format("2026-11-23", DateFormat::Dmy).is_none());
+        assert!(parse_date_with_format("23/11/2026", DateFormat::Iso).is_none());
+    }
+
+    #[test]
+    fn test_ambiguous_dates_warn() {
+        let rows = vec![vec![
+            "A".into(),
+            "nuevo".into(),
+            "01/02/2026".into(),
+            "".into(),
+        ]];
+        let rules = CleaningRules {
+            date_filter: Some(DateFilterRule {
+                column: "fecha".into(),
+                start_date: Some("2026-01-01".into()),
+                end_date: Some("2026-12-31".into()),
+                date_format: DateFormat::Auto,
+            }),
+            ..Default::default()
+        };
+
+        let (_, summary) = CleaningEngine::process(&headers(), &rows, &rules);
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ambiguas"))
+        );
+    }
+
+    #[test]
+    fn test_start_after_end_keeps_rows_and_warns() {
+        let rows = vec![vec![
+            "A".into(),
+            "nuevo".into(),
+            "2026-11-20".into(),
+            "".into(),
+        ]];
+        let rules = CleaningRules {
+            date_filter: Some(DateFilterRule {
+                column: "fecha".into(),
+                start_date: Some("2026-12-01".into()),
+                end_date: Some("2026-11-01".into()),
+                date_format: DateFormat::Auto,
+            }),
+            ..Default::default()
+        };
+
+        let (_, summary) = CleaningEngine::process(&headers(), &rows, &rules);
+        assert_eq!(summary.kept_rows, 1);
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("posterior"))
+        );
+    }
+
+    #[test]
+    fn test_status_alias_and_empty_status() {
+        let headers = vec!["nombre".into(), "estado".into()];
+        let rows = vec![
+            vec!["A".into(), "".into()],
+            vec!["B".into(), "nuevo".into()],
+        ];
+
+        let rules = CleaningRules {
+            excluded_statuses: vec!["".into()],
+            ..Default::default()
+        };
+
+        let (_, summary) = CleaningEngine::process(&headers, &rows, &rules);
+        assert_eq!(summary.excluded_by_status, 1);
+        assert_eq!(summary.kept_rows, 1);
+    }
+
+    #[test]
+    fn test_normalization_can_be_disabled() {
+        let rows = vec![vec![
+            "  Juan   Perez  ".into(),
+            "  nuevo  ".into(),
+            "".into(),
+            "".into(),
+        ]];
+
+        let rules = CleaningRules::default();
+        let (cleaned, _) = CleaningEngine::process(&headers(), &rows, &rules);
+
+        assert_eq!(cleaned[0][0], "  Juan   Perez  ");
+        assert_eq!(cleaned[0][1], "  nuevo  ");
+    }
+
+    #[test]
+    fn test_long_rows_are_always_excluded() {
+        let rows = vec![vec![
+            "Juan".into(),
+            "nuevo".into(),
+            "".into(),
+            "".into(),
+            "extra".into(),
+        ]];
+
+        let rules = CleaningRules::default();
+        let (_, summary) = CleaningEngine::process(&headers(), &rows, &rules);
+
+        assert_eq!(summary.excluded_by_invalid, 1);
+        assert_eq!(summary.kept_rows, 0);
     }
 }

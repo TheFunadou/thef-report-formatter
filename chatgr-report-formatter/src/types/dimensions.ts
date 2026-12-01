@@ -1,3 +1,5 @@
+import type { Theme } from '../lib/theme'
+
 export type DimensionType = 'status' | 'priority' | 'source' | 'medium'
 
 export interface DimensionCategory {
@@ -14,4 +16,5 @@ export interface DimensionCategory {
 export interface AppSettings {
   defaultExportPath: string
   onboardingCompleted: boolean
+  theme: Theme
 }

@@ -1,8 +1,8 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "chatgr-report-formatter",
+  "productName": "ChatGR Reportes",
   "version": "0.1.0",
-  "identifier": "com.tauri.dev",
+  "identifier": "com.crmreporter.bythef",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
@@ -12,11 +12,14 @@
   "app": {
     "windows": [
       {
-        "title": "chatgr-report-formatter",
-        "width": 800,
-        "height": 600,
+        "title": "ChatGR Reportes",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 640,
         "resizable": true,
-        "fullscreen": false
+        "fullscreen": false,
+        "dragDropEnabled": true
       }
     ],
     "security": {
@@ -26,6 +29,13 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "thefunadou",
+    "license": "MIT",
+    "licenseFile": "../../LICENSE",
+    "category": "Business",
+    "shortDescription": "Reportes comerciales desde CSV, sin conexión.",
+    "longDescription": "Aplicación de escritorio offline para importar exportaciones CSV de CRM, limpiar los datos en memoria y generar reportes XLSX o PDF con métricas comerciales, gráficas y categorías personalizables.",
+    "copyright": "© 2026 thefunadou",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

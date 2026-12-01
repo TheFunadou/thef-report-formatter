@@ -1,130 +1,127 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { HomeScreen } from './HomeScreen'
 import { registerMockCommand, clearMockCommands } from '../../../lib/tauri'
+import type { FileDropEvent } from '../../../lib/tauri'
 
-describe('HomeScreen (Phase 4 Import and Modes)', () => {
+function registerCsvSelection(paths: string[]) {
+  registerMockCommand('pick_csv_files_dialog', () => paths)
+  registerMockCommand('validate_csv_file', (args: any) => ({
+    path: args.path,
+    fileName: String(args.path).split('/').pop(),
+    fileSize: 1024,
+  }))
+}
+
+describe('HomeScreen import flow', () => {
   beforeEach(() => {
     clearMockCommands()
   })
 
-  it('renders default Individual mode and dropzone', () => {
-    render(<HomeScreen exportPath="C:/Reportes_CRM" onOpenSettings={vi.fn()} />)
+  it('renders the unified dropzone and the default export folder', () => {
+    render(<HomeScreen exportPath="C:/Users/Ana/Documents" onOpenSettings={vi.fn()} />)
 
-    expect(screen.getByText(/Individual \(Predeterminado\)/i)).toBeInTheDocument()
-    expect(screen.getByText(/Múltiple en lote/i)).toBeInTheDocument()
-    expect(screen.getByText(/Arrastra tu archivo CSV aquí/i)).toBeInTheDocument()
-    expect(screen.getByText('C:/Reportes_CRM')).toBeInTheDocument()
+    expect(screen.getByText(/Arrastra uno o varios archivos CSV aquí/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Seleccionar archivos CSV/i })).toBeInTheDocument()
+    expect(screen.getByText('C:/Users/Ana/Documents')).toBeInTheDocument()
+    expect(screen.queryByText(/Individual \(Predeterminado\)/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Múltiple en lote/i)).not.toBeInTheDocument()
   })
 
-  it('selects a valid CSV file via dialog and derives output name', async () => {
-    registerMockCommand('pick_csv_files_dialog', () => [
-      'C:/Datos/ventas_noviembre.csv',
-    ])
+  it('selects a valid CSV file via dialog and derives the output name', async () => {
+    registerCsvSelection(['C:/Datos/ventas_noviembre.csv'])
 
-    registerMockCommand('validate_csv_file', (args: any) => ({
-      path: args.path,
-      fileName: 'ventas_noviembre.csv',
-      fileSize: 1048576, // 1 MB
-    }))
+    render(<HomeScreen exportPath="C:/Users/Ana/Documents" onOpenSettings={vi.fn()} />)
 
-    render(<HomeScreen exportPath="C:/Reportes_CRM" onOpenSettings={vi.fn()} />)
-
-    const selectBtn = screen.getByRole('button', { name: /Seleccionar archivo CSV/i })
-    fireEvent.click(selectBtn)
+    fireEvent.click(screen.getByRole('button', { name: /Seleccionar archivos CSV/i }))
 
     await waitFor(() => {
       expect(screen.getByText('ventas_noviembre.csv')).toBeInTheDocument()
     })
 
-    expect(screen.getByText(/1.0 MB/i)).toBeInTheDocument()
-    // Derived name input check
-    const nameInput = screen.getByDisplayValue('reporte_ventas_noviembre')
-    expect(nameInput).toBeInTheDocument()
-
-    // Process button enabled
-    const processBtn = screen.getByRole('button', { name: /Procesar y Exportar/i })
-    expect(processBtn).not.toBeDisabled()
+    expect(screen.getByText(/1\.0 KB/i)).toBeInTheDocument()
+    expect(screen.getByText(/1 archivo · reporte con detalle completo/i)).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('reporte_ventas_noviembre')).toBeInTheDocument()
+    })
+    expect(screen.getByRole('button', { name: /Procesar y Exportar/i })).not.toBeDisabled()
   })
 
-  it('shows resolution dialog when multiple files are selected in Individual mode', async () => {
-    registerMockCommand('pick_csv_files_dialog', () => [
-      'C:/Datos/leads_1.csv',
-      'C:/Datos/leads_2.csv',
-    ])
+  it('processes several files as a batch without asking for a mode', async () => {
+    registerCsvSelection(['C:/Datos/leads_1.csv', 'C:/Datos/leads_2.csv'])
 
-    registerMockCommand('validate_csv_file', (args: any) => ({
-      path: args.path,
-      fileName: args.path.split('/').pop(),
-      fileSize: 2048,
-    }))
+    render(<HomeScreen exportPath="C:/Users/Ana/Documents" onOpenSettings={vi.fn()} />)
 
-    render(<HomeScreen exportPath="C:/Reportes_CRM" onOpenSettings={vi.fn()} />)
-
-    fireEvent.click(screen.getByRole('button', { name: /Seleccionar archivo CSV/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Seleccionar archivos CSV/i }))
 
     await waitFor(() => {
-      expect(
-        screen.getByText(/Selección múltiple en modo Individual/i)
-      ).toBeInTheDocument()
+      expect(screen.getByText('leads_1.csv')).toBeInTheDocument()
+      expect(screen.getByText('leads_2.csv')).toBeInTheDocument()
     })
 
-    // Test choice: "Conservar solo el primero"
-    fireEvent.click(screen.getByRole('button', { name: /Conservar solo el primero/i }))
-
+    expect(
+      screen.getByText(/2 archivos · un reporte por CSV/i)
+    ).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('reporte')).toBeInTheDocument()
+    })
     expect(
       screen.queryByText(/Selección múltiple en modo Individual/i)
     ).not.toBeInTheDocument()
-    expect(screen.getByText('leads_1.csv')).toBeInTheDocument()
-    expect(screen.queryByText('leads_2.csv')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Procesar y Exportar/i })).not.toBeDisabled()
   })
 
-  it('switches to Multiple mode from the resolution dialog', async () => {
-    registerMockCommand('pick_csv_files_dialog', () => [
-      'C:/Datos/leads_1.csv',
-      'C:/Datos/leads_2.csv',
-    ])
+  it('accepts CSV files dropped through the native Tauri event', async () => {
+    let emitDrop: ((event: FileDropEvent) => void) | undefined
 
+    registerMockCommand('subscribe_to_file_drop', ({ onEvent }: any) => {
+      emitDrop = onEvent
+      return () => {}
+    })
     registerMockCommand('validate_csv_file', (args: any) => ({
       path: args.path,
-      fileName: args.path.split('/').pop(),
-      fileSize: 2048,
+      fileName: 'arrastrado.csv',
+      fileSize: 512,
     }))
 
-    render(<HomeScreen exportPath="C:/Reportes_CRM" onOpenSettings={vi.fn()} />)
+    render(<HomeScreen exportPath="C:/Users/Ana/Documents" onOpenSettings={vi.fn()} />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Seleccionar archivo CSV/i }))
+    await waitFor(() => expect(emitDrop).toBeDefined())
 
-    await waitFor(() => {
-      expect(
-        screen.getByText(/Selección múltiple en modo Individual/i)
-      ).toBeInTheDocument()
+    await act(async () => {
+      emitDrop?.({ type: 'drop', paths: ['C:/Datos/arrastrado.csv'] })
     })
 
-    // Click "Cambiar a modo Múltiple"
-    fireEvent.click(screen.getByRole('button', { name: /Cambiar a modo Múltiple/i }))
+    await waitFor(() => {
+      expect(screen.getByText('arrastrado.csv')).toBeInTheDocument()
+    })
+  })
 
-    expect(screen.getByText('leads_1.csv')).toBeInTheDocument()
-    expect(screen.getByText('leads_2.csv')).toBeInTheDocument()
-    expect(screen.getByText(/Modo múltiple en lote/i)).toBeInTheDocument()
+  it('ignores dropped files that are not CSV and explains why', async () => {
+    let emitDrop: ((event: FileDropEvent) => void) | undefined
+
+    registerMockCommand('subscribe_to_file_drop', ({ onEvent }: any) => {
+      emitDrop = onEvent
+      return () => {}
+    })
+
+    render(<HomeScreen exportPath="C:/Users/Ana/Documents" onOpenSettings={vi.fn()} />)
+
+    await waitFor(() => expect(emitDrop).toBeDefined())
+
+    await act(async () => {
+      emitDrop?.({ type: 'drop', paths: ['C:/Datos/notas.txt'] })
+    })
+
+    expect(
+      await screen.findByText(/Solo se pueden cargar archivos con extensión \.csv/i)
+    ).toBeInTheDocument()
   })
 
   it('removes files individually and allows clearing all', async () => {
-    registerMockCommand('pick_csv_files_dialog', () => [
-      'C:/Datos/archivo_a.csv',
-      'C:/Datos/archivo_b.csv',
-    ])
+    registerCsvSelection(['C:/Datos/archivo_a.csv', 'C:/Datos/archivo_b.csv'])
 
-    registerMockCommand('validate_csv_file', (args: any) => ({
-      path: args.path,
-      fileName: args.path.split('/').pop(),
-      fileSize: 1024,
-    }))
-
-    render(<HomeScreen exportPath="C:/Reportes_CRM" onOpenSettings={vi.fn()} />)
-
-    // Switch to multiple mode first
-    fireEvent.click(screen.getByRole('button', { name: /Múltiple en lote/i }))
+    render(<HomeScreen exportPath="C:/Users/Ana/Documents" onOpenSettings={vi.fn()} />)
 
     fireEvent.click(screen.getByRole('button', { name: /Seleccionar archivos CSV/i }))
 
@@ -133,25 +130,17 @@ describe('HomeScreen (Phase 4 Import and Modes)', () => {
       expect(screen.getByText('archivo_b.csv')).toBeInTheDocument()
     })
 
-    // Remove first file
-    const removeButtons = screen.getAllByTitle('Quitar archivo')
-    fireEvent.click(removeButtons[0])
+    fireEvent.click(screen.getAllByTitle('Quitar archivo')[0])
 
     expect(screen.queryByText('archivo_a.csv')).not.toBeInTheDocument()
     expect(screen.getByText('archivo_b.csv')).toBeInTheDocument()
 
-    // Clear all
     fireEvent.click(screen.getByRole('button', { name: /Quitar todos/i }))
     expect(screen.queryByText('archivo_b.csv')).not.toBeInTheDocument()
   })
 
   it('configures cleaning rules per file and keeps them in session', async () => {
-    registerMockCommand('pick_csv_files_dialog', () => ['C:/Datos/leads.csv'])
-    registerMockCommand('validate_csv_file', (args: any) => ({
-      path: args.path,
-      fileName: 'leads.csv',
-      fileSize: 2048,
-    }))
+    registerCsvSelection(['C:/Datos/leads.csv'])
     registerMockCommand('get_csv_preview', () => ({
       path: 'C:/Datos/leads.csv',
       fileName: 'leads.csv',
@@ -180,7 +169,7 @@ describe('HomeScreen (Phase 4 Import and Modes)', () => {
 
     render(
       <HomeScreen
-        exportPath="C:/Reportes_CRM"
+        exportPath="C:/Users/Ana/Documents"
         onOpenSettings={vi.fn()}
         statuses={[
           {
@@ -195,11 +184,18 @@ describe('HomeScreen (Phase 4 Import and Modes)', () => {
       />
     )
 
-    fireEvent.click(screen.getByRole('button', { name: /Seleccionar archivo CSV/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Seleccionar archivos CSV/i }))
     await waitFor(() => expect(screen.getByText('leads.csv')).toBeInTheDocument())
 
     fireEvent.click(screen.getByRole('button', { name: /Reglas de limpieza de leads.csv/i }))
     await waitFor(() => expect(screen.getByText('Reglas de limpieza')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByRole('button', { name: /Usar configuración recomendada/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Simular/i }))
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Aplicar reglas/i })).not.toBeDisabled()
+    })
 
     fireEvent.click(screen.getByRole('button', { name: /Aplicar reglas/i }))
 
@@ -208,15 +204,31 @@ describe('HomeScreen (Phase 4 Import and Modes)', () => {
     })
   })
 
+  it('consumes the file loaded from the library only once', async () => {
+    const onInitialFileConsumed = vi.fn()
+
+    render(
+      <HomeScreen
+        exportPath="C:/Users/Ana/Documents"
+        onOpenSettings={vi.fn()}
+        initialFile={{ path: 'C:/Datos/leads.csv', name: 'leads.csv', size: 1024 }}
+        onInitialFileConsumed={onInitialFileConsumed}
+      />
+    )
+
+    await waitFor(() => expect(onInitialFileConsumed).toHaveBeenCalledTimes(1))
+    expect(screen.getByText('leads.csv')).toBeInTheDocument()
+  })
+
   it('displays error message when validation fails', async () => {
     registerMockCommand('pick_csv_files_dialog', () => ['C:/Datos/corrupt.csv'])
     registerMockCommand('validate_csv_file', () => {
       throw new Error('El archivo CSV está vacío (0 bytes).')
     })
 
-    render(<HomeScreen exportPath="C:/Reportes_CRM" onOpenSettings={vi.fn()} />)
+    render(<HomeScreen exportPath="C:/Users/Ana/Documents" onOpenSettings={vi.fn()} />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Seleccionar archivo CSV/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Seleccionar archivos CSV/i }))
 
     await waitFor(() => {
       expect(
