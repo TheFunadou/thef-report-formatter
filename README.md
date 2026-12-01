@@ -1,4 +1,4 @@
-# thef Reportes
+# ThefReportes
 
 **Aplicación de escritorio offline para convertir exportaciones CSV de un CRM en reportes comerciales en Excel o PDF.**
 
