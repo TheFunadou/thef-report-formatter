@@ -1,4 +1,4 @@
-# ChatGR Reportes
+# thef Reportes
 
 **Aplicación de escritorio offline para convertir exportaciones CSV de un CRM en reportes comerciales en Excel o PDF.**
 
@@ -9,9 +9,9 @@
 
 > **Estado:** MVP funcional. Se aceptan forks, reportes de errores y contribuciones.
 
-ChatGR Reportes nace para eliminar la limpieza manual de exportaciones de CRM. La aplicación importa uno o varios CSV, aplica reglas de limpieza en memoria, calcula métricas comerciales y genera un libro XLSX completo o un PDF ejecutivo. Todo ocurre en la computadora del usuario: no hay servidor, API remota ni telemetría.
+thef Reportes nace para eliminar la limpieza manual de exportaciones de CRM. La aplicación importa uno o varios CSV, aplica reglas de limpieza en memoria, calcula métricas comerciales y genera un libro XLSX completo o un PDF ejecutivo. Todo ocurre en la computadora del usuario: no hay servidor, API remota ni telemetría.
 
-La aplicación de escritorio vive en [`chatgr-report-formatter/`](chatgr-report-formatter/). Consulta su [README técnico](chatgr-report-formatter/README.md) para detalles de desarrollo y compilación.
+La aplicación de escritorio vive en [`thef-report-formatter/`](thef-report-formatter/). Consulta su [README técnico](thef-report-formatter/README.md) para detalles de desarrollo y compilación.
 
 ## Características
 
@@ -45,7 +45,7 @@ La aplicación de escritorio vive en [`chatgr-report-formatter/`](chatgr-report-
 
 ```bash
 # Desde la raíz del repositorio
-cd chatgr-report-formatter
+cd thef-report-formatter
 pnpm install
 
 # Aplicación de escritorio en modo desarrollo
@@ -74,13 +74,13 @@ La interfaz web no tiene acceso a los comandos locales de Tauri; usa `pnpm tauri
 | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` | Análisis estático de Rust |
 | `pnpm tauri build` | Compilación de la aplicación y sus instaladores |
 
-Los artefactos de escritorio se generan en `chatgr-report-formatter/src-tauri/target/release/bundle/` (DEB, RPM y AppImage en Linux; MSI/NSIS en Windows; DMG/app en macOS).
+Los artefactos de escritorio se generan en `thef-report-formatter/src-tauri/target/release/bundle/` (DEB, RPM y AppImage en Linux; MSI/NSIS en Windows; DMG/app en macOS).
 
 ## Estructura del repositorio
 
 ```text
 .
-├── chatgr-report-formatter/       Aplicación Tauri + React
+├── thef-report-formatter/       Aplicación Tauri + React
 │   ├── src/                       Interfaz, componentes y lógica de presentación
 │   ├── src-tauri/                 Comandos Tauri, dominio Rust e infraestructura
 │   ├── README.md                  Guía técnica de la aplicación
@@ -113,7 +113,7 @@ El MVP se compiló y verificó en Linux con bundles DEB, RPM y AppImage. Tauri v
 4. Ejecuta las verificaciones antes de abrir el pull request:
 
    ```bash
-   cd chatgr-report-formatter
+   cd thef-report-formatter
    pnpm lint
    pnpm test
    pnpm build

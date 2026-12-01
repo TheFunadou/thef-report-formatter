@@ -105,7 +105,7 @@ pub fn validate_export_folder_path(path: &str) -> Result<(), String> {
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
     let probe = folder.join(format!(
-        ".chatgr-write-test-{}-{}",
+        ".thef-write-test-{}-{}",
         std::process::id(),
         stamp
     ));
@@ -166,7 +166,7 @@ mod tests {
     fn validate_export_folder_rejects_empty_missing_and_files() {
         assert!(validate_export_folder_path("   ").is_err());
 
-        let missing = std::env::temp_dir().join("chatgr-carpeta-inexistente-xyz");
+        let missing = std::env::temp_dir().join("thef-carpeta-inexistente-xyz");
         assert!(validate_export_folder_path(&missing.to_string_lossy()).is_err());
 
         let temp = tempfile::NamedTempFile::new().expect("temp file");

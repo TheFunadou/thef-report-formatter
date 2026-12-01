@@ -1,6 +1,6 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "ChatGR Reportes",
+  "productName": "thef Reportes",
   "version": "0.1.0",
   "identifier": "com.crmreporter.bythef",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "ChatGR Reportes",
+        "title": "thef Reportes",
         "width": 1200,
         "height": 800,
         "minWidth": 900,

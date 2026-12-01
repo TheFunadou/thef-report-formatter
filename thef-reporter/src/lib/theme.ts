@@ -1,6 +1,6 @@
 export type Theme = 'light' | 'dark'
 
-const THEME_CACHE_KEY = 'chatgr-theme'
+const THEME_CACHE_KEY = 'thef-theme'
 
 /** Reads the pre-paint cache. It is only a hint; SQLite remains the source. */
 export function readCachedTheme(): Theme {

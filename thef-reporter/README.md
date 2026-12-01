@@ -1,4 +1,4 @@
-# ChatGR Reportes
+# thef Reportes
 
 > Documentación general, licencia y guía de contribución: [README principal](../README.md).
 

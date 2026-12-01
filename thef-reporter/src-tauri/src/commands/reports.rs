@@ -258,7 +258,7 @@ fn write_atomic(
         .unwrap_or(0);
     let extension = format.extension();
     let temporary = parent.join(format!(
-        ".chatgr-report-{}-{stamp}.{extension}.tmp",
+        ".thef-report-{}-{stamp}.{extension}.tmp",
         std::process::id()
     ));
 
@@ -299,7 +299,7 @@ fn write_atomic(
             }
 
             let backup = parent.join(format!(
-                ".chatgr-report-{}-{stamp}.{extension}.bak",
+                ".thef-report-{}-{stamp}.{extension}.bak",
                 std::process::id()
             ));
 
@@ -778,7 +778,7 @@ D,contactado,Pedro,Plan C\n";
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().to_string())
             .filter(|name| {
-                name.starts_with(".chatgr-report-")
+                name.starts_with(".thef-report-")
                     && (name.ends_with(".tmp") || name.ends_with(".bak"))
             })
             .collect();

@@ -1,5 +1,5 @@
 {
-  "name": "chatgr-report-formatter",
+  "name": "thef-report-formatter",
   "private": true,
   "version": "0.1.0",
   "description": "Aplicación de escritorio offline para generar reportes comerciales desde exportaciones CSV de CRM.",
