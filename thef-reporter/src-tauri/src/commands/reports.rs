@@ -2,9 +2,10 @@ use crate::commands::csv::read_and_clean_csv;
 use crate::commands::settings::validate_export_folder_path;
 use crate::domain::cleaning::{CleaningRules, CleaningSummary};
 use crate::domain::metrics::{MetricsEngine, ReportMetrics};
-use crate::domain::models::DimensionCategory;
+use crate::domain::models::{DimensionCategory, GeneratedReportItem};
 use crate::domain::report::{
-    ExportReportResult, ReportError, ReportFormat, normalize_output_name, resolve_target_path,
+    DEFAULT_REPORT_TITLE, ExportReportResult, ReportError, ReportFormat, normalize_output_name,
+    normalize_report_title, resolve_target_path,
 };
 use crate::domain::report_data::ReportData;
 use crate::infrastructure::excel_writer::build_report;
@@ -63,6 +64,7 @@ pub(crate) struct ExportContext<'a> {
     pub folder: &'a str,
     pub categories: &'a [DimensionCategory],
     pub output_name: &'a str,
+    pub report_title: Option<&'a str>,
     pub overwrite: bool,
     pub format: ReportFormat,
 }
@@ -89,6 +91,7 @@ pub fn export_report(
     output_folder: Option<String>,
     overwrite: bool,
     format: Option<ReportFormat>,
+    report_title: Option<String>,
 ) -> Result<ExportReportResult, ReportError> {
     let (default_folder, categories) = {
         let db = state
@@ -114,6 +117,7 @@ pub fn export_report(
             folder: &folder,
             categories: &categories,
             output_name: &output_name,
+            report_title: report_title.as_deref(),
             overwrite,
             format: format.unwrap_or_default(),
         },
@@ -127,23 +131,65 @@ pub fn export_report(
         .unwrap_or("archivo.csv")
         .to_string();
     let source_size = fs::metadata(&path).ok().map(|metadata| metadata.len());
+
     let registration = state
         .db
         .lock()
         .map_err(|error| error.to_string())
-        .and_then(|db| {
-            db.touch_source_file(&path, &source_file_name, source_size)
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+        .map(|db| {
+            register_export_in_library(&db, &path, &source_file_name, source_size, &mut result)
         });
 
     if let Err(error) = registration {
+        result.warnings.push(format!(
+            "El reporte se generó, pero no se pudo actualizar la biblioteca: {error}"
+        ));
+    }
+
+    Ok(result)
+}
+
+/// Registers the processed CSV and the generated report in the local library.
+///
+/// Both writes are best-effort: the report file already exists, so a SQLite
+/// failure is reported as a warning and never turns a successful export into
+/// an error.
+pub(crate) fn register_export_in_library(
+    db: &crate::infrastructure::database::Database,
+    source_route: &str,
+    source_file_name: &str,
+    source_size: Option<u64>,
+    result: &mut ExportReportResult,
+) {
+    if let Err(error) = db.touch_source_file(source_route, source_file_name, source_size) {
         result.warnings.push(format!(
             "El reporte se generó, pero no se pudo registrar el CSV en la biblioteca: {error}"
         ));
     }
 
-    Ok(result)
+    let report_size = fs::metadata(&result.file_path)
+        .ok()
+        .map(|metadata| metadata.len());
+    let report = GeneratedReportItem {
+        id: String::new(),
+        source_route: source_route.to_string(),
+        source_file_name: source_file_name.to_string(),
+        report_route: result.file_path.clone(),
+        report_file_name: result.file_name.clone(),
+        folder: result.folder.clone(),
+        format: result.format,
+        total_records: result.total_records,
+        conversion_records: result.conversion_records,
+        generated_at: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        file_size: report_size,
+        is_available: true,
+    };
+
+    if let Err(error) = db.upsert_generated_report(&report) {
+        result.warnings.push(format!(
+            "El reporte se generó, pero no se pudo registrar en la biblioteca de reportes: {error}"
+        ));
+    }
 }
 
 /// Chooses the folder for one export without changing the persisted default.
@@ -187,6 +233,8 @@ pub(crate) fn export_report_with_context(
 
     let file_name = normalize_output_name(context.output_name, context.format)?;
     let target = resolve_target_path(Path::new(context.folder), &file_name, context.overwrite)?;
+    let report_title = normalize_report_title(context.report_title)?;
+    let report_title = report_title.as_deref().unwrap_or(DEFAULT_REPORT_TITLE);
 
     let source_file_name = Path::new(path)
         .file_name()
@@ -197,6 +245,7 @@ pub(crate) fn export_report_with_context(
     let report_data = ReportData {
         source_file_name,
         generated_at: &generated_at,
+        report_title,
         metrics: &metrics,
         cleaning: &cleaned.summary,
         headers: &cleaned.headers,
@@ -472,7 +521,32 @@ mod tests {
                 folder: directory.path().to_str().expect("utf8 temp path"),
                 categories: &categories,
                 output_name,
+                report_title: None,
                 overwrite,
+                format,
+            },
+        )
+    }
+
+    fn export_with_title(
+        directory: &TempDir,
+        content: &str,
+        output_name: &str,
+        report_title: &str,
+        format: ReportFormat,
+    ) -> Result<ExportReportResult, ReportError> {
+        let source = write_source_csv(directory, content);
+        let categories = seeded_categories();
+        export_report_with_context(
+            &source.to_string_lossy(),
+            CleaningRules::default(),
+            None,
+            &ExportContext {
+                folder: directory.path().to_str().expect("utf8 temp path"),
+                categories: &categories,
+                output_name,
+                report_title: Some(report_title),
+                overwrite: false,
                 format,
             },
         )
@@ -613,6 +687,37 @@ Luis,00456,,,media,instagram,organico,Ana,Plan C,,\n";
     }
 
     #[test]
+    fn test_export_registration_tracks_source_and_generated_report() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut result = export_with(&temp, SAMPLE_CSV, "registro", false).expect("export report");
+        let source = temp.path().join("fuente.csv");
+        let db = Database::new_in_memory().expect("in-memory database");
+
+        register_export_in_library(
+            &db,
+            &source.to_string_lossy(),
+            "fuente.csv",
+            Some(42),
+            &mut result,
+        );
+
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(
+            db.get_source_files(None).expect("source library").len(),
+            1,
+            "the processed CSV is registered"
+        );
+
+        let reports = db.get_generated_reports(None).expect("report library");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].report_route, result.file_path);
+        assert_eq!(reports[0].report_file_name, "registro.xlsx");
+        assert_eq!(reports[0].total_records, 4);
+        assert_eq!(reports[0].conversion_records, 1);
+        assert!(reports[0].is_available);
+    }
+
+    #[test]
     fn test_export_report_commercial_analysis_uses_share_of_total() {
         let temp = tempfile::tempdir().expect("temp dir");
         let csv = "nombre,estatus,responsable,producto\n\
@@ -639,7 +744,7 @@ D,contactado,Pedro,Plan C\n";
         assert!((cell_number(&commercial, luis, 3).expect("Luis share") - 0.25).abs() < 1e-9);
 
         let product_section =
-            find_label_row(&commercial, "Compras por producto", 0).expect("product section");
+            find_label_row(&commercial, "Ventas por producto", 0).expect("product section");
         assert_eq!(
             cell_string(&commercial, product_section + 1, 3).as_deref(),
             Some("% del total")
@@ -658,8 +763,8 @@ D,contactado,Pedro,Plan C\n";
 
         let mut workbook = open_workbook_auto(&result.file_path).expect("open workbook");
         let summary = workbook.worksheet_range("Resumen").expect("summary sheet");
-        let section =
-            find_label_row(&summary, "Valor estimado por estatus", 0).expect("estimated section");
+        let section = find_label_row(&summary, "Valor de cotización por estatus", 0)
+            .expect("estimated section");
 
         let compra = (section..summary.height())
             .find(|row| cell_string(&summary, *row, 0).as_deref() == Some("Compra"))
@@ -679,7 +784,8 @@ D,contactado,Pedro,Plan C\n";
             .expect("export pdf");
 
         let text = pdf_text(&result.file_path);
-        assert!(text.contains("% del total"));
+        assert!(text.contains("% leads"));
+        assert!(text.contains("% ventas"));
         assert!(text.contains("75.0%"));
         assert!(text.contains("25.0%"));
 
@@ -713,22 +819,26 @@ D,contactado,Pedro,Plan C\n";
                 "Análisis comercial".to_string(),
                 "Seguimiento".to_string(),
                 "Datos RAW".to_string(),
-                "Auxiliar de gráficas".to_string()
+                "Guía de lectura".to_string(),
+                "Base de filtro".to_string()
             ]
         );
 
         let summary = workbook.worksheet_range("Resumen").expect("summary sheet");
         let leads_row = find_label_row(&summary, "Total de leads", 0).expect("leads KPI");
         assert_eq!(cell_number(&summary, leads_row + 1, 0), Some(4.0));
-        let conversions_row = find_label_row(&summary, "Conversiones", 2).expect("conversion KPI");
+        let conversions_row =
+            find_label_row(&summary, "Ventas realizadas", 2).expect("conversion KPI");
         assert_eq!(cell_number(&summary, conversions_row + 1, 2), Some(1.0));
-        let rate_row = find_label_row(&summary, "Tasa de conversión", 4).expect("rate KPI");
+        let rate_row = find_label_row(&summary, "Tasa de venta", 4).expect("rate KPI");
         let rate = cell_number(&summary, rate_row + 1, 4).expect("rate value");
         assert!((rate - 0.25).abs() < 1e-9);
-        let value_row = find_label_row(&summary, "Valor estimado total", 6).expect("estimated KPI");
+        let value_row =
+            find_label_row(&summary, "Valor de cotización total", 6).expect("estimated KPI");
         assert_eq!(cell_number(&summary, value_row + 1, 6), Some(300.0));
         assert!(find_label_row(&summary, "Sin estatus", 0).is_some());
-        assert!(find_label_row(&summary, "Valor estimado por estatus", 0).is_some());
+        assert!(find_label_row(&summary, "Valor de cotización por estatus", 0).is_some());
+        assert!(find_label_row(&summary, "Valor de cotización por producto", 0).is_some());
 
         let commercial = workbook
             .worksheet_range("Análisis comercial")
@@ -751,13 +861,123 @@ D,contactado,Pedro,Plan C\n";
         assert_eq!(cell_string(&raw, 0, 0).as_deref(), Some("nombre"));
         assert_eq!(cell_string(&raw, 1, 1).as_deref(), Some("00123"));
 
-        assert_eq!(chart_count(&result.file_path), 7);
+        let guide = workbook
+            .worksheet_range("Guía de lectura")
+            .expect("guide sheet");
+        for label in [
+            "Ventas realizadas",
+            "Sin catalogar",
+            "Valor de cotización reconocido",
+            "Lead sin valor de cotización",
+            "Valor no reconocido",
+            "Valor de cotización por producto",
+        ] {
+            assert!(
+                find_label_row(&guide, label, 0).is_some(),
+                "missing guide row: {label}"
+            );
+        }
+        assert!((0..guide.height()).any(|row| {
+            cell_string(&guide, row, 1).is_some_and(|text| text.contains("valor_estimado"))
+        }));
+
+        assert_eq!(chart_count(&result.file_path), 8);
         assert_eq!(chart_type_count(&result.file_path, "<c:pieChart>"), 3);
-        assert_eq!(chart_type_count(&result.file_path, "<c:barChart>"), 4);
+        assert_eq!(chart_type_count(&result.file_path, "<c:barChart>"), 5);
 
         let workbook_xml = zip_entry(&result.file_path, "xl/workbook.xml");
-        assert!(workbook_xml.contains("Auxiliar de gráficas"));
+        assert!(workbook_xml.contains("Base de filtro"));
         assert!(workbook_xml.contains("state=\"hidden\""));
+        assert!(workbook_xml.contains("ListaResponsables"));
+        assert!(workbook_xml.contains("ResponsableSeleccionado"));
+    }
+
+    #[test]
+    fn test_export_report_responsible_filter_has_formulas_validation_and_cached_values() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let result =
+            export_with(&temp, SAMPLE_CSV, "filtro_responsable", false).expect("export report");
+
+        let mut workbook = open_workbook_auto(&result.file_path).expect("open workbook");
+        let summary = workbook.worksheet_range("Resumen").expect("summary sheet");
+        let selector_row =
+            find_label_row(&summary, "Filtrar por responsable", 0).expect("filter label");
+        assert_eq!(
+            cell_string(&summary, selector_row, 1).as_deref(),
+            Some("Todos")
+        );
+        let leads_row = find_label_row(&summary, "Total de leads", 0).expect("leads KPI");
+        assert_eq!(cell_number(&summary, leads_row + 1, 0), Some(4.0));
+        let conversions_row =
+            find_label_row(&summary, "Ventas realizadas", 2).expect("conversion KPI");
+        assert_eq!(cell_number(&summary, conversions_row + 1, 2), Some(1.0));
+        let rate_row = find_label_row(&summary, "Tasa de venta", 4).expect("rate KPI");
+        let rate = cell_number(&summary, rate_row + 1, 4).expect("rate value");
+        assert!((rate - 0.25).abs() < 1e-9);
+
+        let commercial = workbook
+            .worksheet_range("Análisis comercial")
+            .expect("commercial sheet");
+        assert!(find_label_row(&commercial, "Filtro activo: Todos", 0).is_some());
+        let ana_row = find_label_row(&commercial, "Ana", 0).expect("Ana group");
+        assert_eq!(cell_number(&commercial, ana_row, 1), Some(3.0));
+        assert_eq!(cell_number(&commercial, ana_row, 2), Some(1.0));
+
+        let filter_base = workbook
+            .worksheet_range("Base de filtro")
+            .expect("filter base sheet");
+        let all_row = find_label_row(&filter_base, "Todos", 0).expect("all row");
+        assert_eq!(cell_number(&filter_base, all_row, 1), Some(4.0));
+        assert_eq!(cell_number(&filter_base, all_row, 2), Some(1.0));
+        let ana_filter_row = find_label_row(&filter_base, "Ana", 0).expect("Ana filter row");
+        assert_eq!(cell_number(&filter_base, ana_filter_row, 1), Some(3.0));
+        assert_eq!(cell_number(&filter_base, ana_filter_row, 2), Some(1.0));
+        let luis_filter_row = find_label_row(&filter_base, "Luis", 0).expect("Luis filter row");
+        assert_eq!(cell_number(&filter_base, luis_filter_row, 1), Some(1.0));
+        assert_eq!(cell_number(&filter_base, luis_filter_row, 2), Some(0.0));
+
+        let summary_xml = zip_entry(&result.file_path, "xl/worksheets/sheet1.xml");
+        assert!(summary_xml.contains("SUMIF('Base de filtro'!"));
+        assert!(summary_xml.contains("ResponsableSeleccionado"));
+        assert!(summary_xml.contains("<dataValidation"));
+        assert!(summary_xml.contains("ListaResponsables"));
+
+        let commercial_xml = zip_entry(&result.file_path, "xl/worksheets/sheet2.xml");
+        assert!(commercial_xml.contains("Filtro activo"));
+        assert!(commercial_xml.contains("SUMIF('Base de filtro'!"));
+    }
+
+    #[test]
+    fn test_export_report_without_responsible_has_no_filter_sheet() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let result = export_with(
+            &temp,
+            "nombre,estatus,valor_estimado\nA,compra,100\nB,nuevo,200\n",
+            "sin_responsable",
+            false,
+        )
+        .expect("export report");
+
+        let mut workbook = open_workbook_auto(&result.file_path).expect("open workbook");
+        assert_eq!(
+            workbook.sheet_names(),
+            vec![
+                "Resumen".to_string(),
+                "Análisis comercial".to_string(),
+                "Seguimiento".to_string(),
+                "Datos RAW".to_string(),
+                "Guía de lectura".to_string()
+            ]
+        );
+
+        let summary = workbook.worksheet_range("Resumen").expect("summary sheet");
+        assert!(find_label_row(&summary, "Filtrar por responsable", 0).is_none());
+
+        let workbook_xml = zip_entry(&result.file_path, "xl/workbook.xml");
+        assert!(!workbook_xml.contains("ListaResponsables"));
+        assert!(!workbook_xml.contains("ResponsableSeleccionado"));
+        let summary_xml = zip_entry(&result.file_path, "xl/worksheets/sheet1.xml");
+        assert!(!summary_xml.contains("<dataValidation"));
     }
 
     #[test]
@@ -803,6 +1023,7 @@ D,contactado,Pedro,Plan C\n";
                 folder: &missing_folder.to_string_lossy(),
                 categories: &categories,
                 output_name: "reporte",
+                report_title: None,
                 overwrite: false,
                 format: ReportFormat::Xlsx,
             },
@@ -941,12 +1162,12 @@ D,contactado,Pedro,Plan C\n";
             .expect("follow-up sheet");
         let summary = (0..follow_up.height())
             .filter_map(|row| cell_string(&follow_up, row, 0))
-            .find(|text| text.starts_with("Registros no convertidos:"))
+            .find(|text| text.starts_with("Registros sin venta:"))
             .expect("follow-up summary");
         assert!(summary.contains("Con fecha: 1"));
         assert!(summary.contains("Fecha inválida: 1"));
         assert!(summary.contains("Sin fecha: 1"));
-        assert!(summary.contains("Registros no convertidos: 3"));
+        assert!(summary.contains("Registros sin venta: 3"));
     }
 
     #[test]
@@ -967,11 +1188,11 @@ D,contactado,Pedro,Plan C\n";
 
         assert_eq!(result.total_records, 0);
         let mut workbook = open_workbook_auto(&result.file_path).expect("open workbook");
-        assert_eq!(workbook.sheet_names().len(), 4);
+        assert_eq!(workbook.sheet_names().len(), 5);
         let summary = workbook.worksheet_range("Resumen").expect("summary sheet");
         let leads_row = find_label_row(&summary, "Total de leads", 0).expect("leads KPI");
         assert_eq!(cell_number(&summary, leads_row + 1, 0), Some(0.0));
-        let rate_row = find_label_row(&summary, "Tasa de conversión", 4).expect("rate KPI");
+        let rate_row = find_label_row(&summary, "Tasa de venta", 4).expect("rate KPI");
         assert_eq!(
             cell_string(&summary, rate_row + 1, 4).as_deref(),
             Some("Sin datos")
@@ -991,11 +1212,60 @@ D,contactado,Pedro,Plan C\n";
         assert!(charts.contains("Leads por estatus"));
         assert!(charts.contains("Leads por prioridad"));
         assert!(charts.contains("Leads por responsable"));
-        assert!(charts.contains("Valor estimado por estatus"));
+        assert!(charts.contains("Valor de cotización por estatus"));
+        assert!(charts.contains("Valor de cotización por producto"));
         assert!(charts.contains("Origen por registros"));
         assert!(charts.contains("Medio por registros"));
-        assert!(charts.contains("Compras por producto"));
+        assert!(charts.contains("Ventas por producto"));
         assert!(charts.contains("<c:showPercent val=\"1\"/>"));
+    }
+
+    #[test]
+    fn test_export_report_embeds_custom_title_in_xlsx_and_pdf() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let title = "Reporte de ventas de octubre";
+
+        let xlsx = export_with_title(
+            &temp,
+            SAMPLE_CSV,
+            "titulo_personalizado",
+            title,
+            ReportFormat::Xlsx,
+        )
+        .expect("export xlsx");
+        let mut workbook = open_workbook_auto(&xlsx.file_path).expect("open workbook");
+        let summary = workbook.worksheet_range("Resumen").expect("summary sheet");
+        assert_eq!(cell_string(&summary, 0, 0).as_deref(), Some(title));
+        assert!(
+            zip_entry(&xlsx.file_path, "docProps/core.xml").contains(title),
+            "workbook metadata keeps the title"
+        );
+
+        let pdf = export_with_title(
+            &temp,
+            SAMPLE_CSV,
+            "titulo_personalizado",
+            title,
+            ReportFormat::Pdf,
+        )
+        .expect("export pdf");
+        assert!(pdf_text(&pdf.file_path).contains(title));
+    }
+
+    #[test]
+    fn test_export_report_rejects_an_overlong_title() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let error = export_with_title(
+            &temp,
+            SAMPLE_CSV,
+            "titulo_largo",
+            &"x".repeat(81),
+            ReportFormat::Xlsx,
+        )
+        .expect_err("title too long");
+
+        assert_eq!(error.code, ReportErrorCode::InvalidTitle);
+        assert!(error.message.contains("80"));
     }
 
     #[test]
@@ -1013,7 +1283,8 @@ D,contactado,Pedro,Plan C\n";
 
         let mut workbook = open_workbook_auto(&result.file_path).expect("open workbook");
         let summary = workbook.worksheet_range("Resumen").expect("summary sheet");
-        let value_row = find_label_row(&summary, "Valor estimado total", 6).expect("estimated KPI");
+        let value_row =
+            find_label_row(&summary, "Valor de cotización total", 6).expect("estimated KPI");
         assert_eq!(
             cell_string(&summary, value_row + 1, 6).as_deref(),
             Some("Sin columna")
@@ -1023,7 +1294,7 @@ D,contactado,Pedro,Plan C\n";
                 cell_string(&summary, row, 0)
                     .as_deref()
                     .is_some_and(|text| {
-                        text.contains("No se detectó una columna de valor estimado")
+                        text.contains("No se detectó una columna de valor de cotización")
                     })
             }),
             "missing estimated-value note"
@@ -1035,7 +1306,51 @@ D,contactado,Pedro,Plan C\n";
     }
 
     #[test]
-    fn test_export_report_groups_more_than_ten_agents_as_otras_only_in_chart() {
+    fn test_export_report_explains_valid_empty_and_invalid_values() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let result = export_with(
+            &temp,
+            "nombre,estatus,valor_estimado\nAna,compra,100\nLuis,nuevo,pendiente\nPedro,nuevo,\n",
+            "valores_explicados",
+            false,
+        )
+        .expect("export report");
+
+        let mut workbook = open_workbook_auto(&result.file_path).expect("open workbook");
+        let summary = workbook.worksheet_range("Resumen").expect("summary sheet");
+        for text in [
+            "Cómo interpretar los valores",
+            "Valor de cotización reconocido: número interpretable que se incluye en la suma y el promedio.",
+            "Lead sin valor de cotización: celda sin contenido que se cuenta aparte y no se interpreta como cero.",
+            "Valor no reconocido: contenido que no se pudo interpretar como número y se excluye de la suma y del promedio.",
+        ] {
+            assert!(
+                (0..summary.height())
+                    .any(|row| cell_string(&summary, row, 0).as_deref() == Some(text)),
+                "missing value explanation: {text}"
+            );
+        }
+        assert!((0..summary.height()).any(|row| {
+            cell_string(&summary, row, 0).is_some_and(|text| text.contains("«pendiente»"))
+        }));
+
+        let guide = workbook
+            .worksheet_range("Guía de lectura")
+            .expect("guide sheet");
+        for label in [
+            "Valor de cotización reconocido",
+            "Lead sin valor de cotización",
+            "Valor no reconocido",
+        ] {
+            assert!(
+                find_label_row(&guide, label, 0).is_some(),
+                "missing guide row: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_export_report_keeps_every_agent_in_tables_and_hidden_filter() {
         let temp = tempfile::tempdir().expect("temp dir");
         let mut csv = String::from("nombre,estatus,valor_estimado,responsable\n");
         for index in 1..=12 {
@@ -1056,18 +1371,18 @@ D,contactado,Pedro,Plan C\n";
             );
         }
 
-        let helper = workbook
-            .worksheet_range("Auxiliar de gráficas")
-            .expect("chart helper sheet");
-        assert!(find_label_row(&helper, "Otras", 0).is_some());
-
-        // Nine named agents plus the grouped "Otras" slice.
-        let agent_labels = (0..helper.height())
-            .filter_map(|row| cell_string(&helper, row, 0))
+        let filter_base = workbook
+            .worksheet_range("Base de filtro")
+            .expect("filter base sheet");
+        let agent_labels = (0..filter_base.height())
+            .filter_map(|row| cell_string(&filter_base, row, 0))
             .filter(|label| label.starts_with("Agente "))
             .count();
-        assert_eq!(agent_labels, 9);
+        assert_eq!(agent_labels, 12);
+        assert!(find_label_row(&filter_base, "Otras", 0).is_none());
+
         assert_eq!(chart_type_count(&result.file_path, "<c:pieChart>"), 2);
+        assert_eq!(chart_type_count(&result.file_path, "<c:barChart>"), 1);
     }
 
     fn pdf_text(path: &str) -> String {
@@ -1101,14 +1416,32 @@ D,contactado,Pedro,Plan C\n";
         let text = pdf_text(&result.file_path);
         assert!(text.contains("Reporte comercial"));
         assert!(text.contains("Total de leads"));
-        assert!(text.contains("Conversiones"));
-        assert!(text.contains("Tasa de conversión"));
-        assert!(text.contains("Valor estimado"));
+        assert!(text.contains("Ventas realizadas"));
+        assert!(text.contains("Tasa de venta"));
+        assert!(text.contains("Valor de cotización"));
         assert!(text.contains("Leads por estatus"));
         assert!(text.contains("Leads por prioridad"));
-        assert!(text.contains("Leads por responsable"));
-        assert!(text.contains("Valor estimado por estatus"));
-        assert!(text.contains("Conversiones"));
+        assert!(text.contains("Resumen por responsable"));
+        assert!(text.contains("Detalle por responsable"));
+        assert!(text.contains("Ana"));
+        assert!(text.contains("Luis"));
+        assert!(text.contains(
+            "Leads: 3 · Ventas realizadas: 1 · Tasa de venta: 33.3% · Participación: 75.0%"
+        ));
+        assert!(text.contains(
+            "Leads: 1 · Ventas realizadas: 0 · Tasa de venta: 0.0% · Participación: 25.0%"
+        ));
+        assert!(text.contains("Sin ventas realizadas registradas para este responsable"));
+        assert!(text.contains("Producto"));
+        assert!(text.contains("Origen"));
+        assert!(text.contains("Medio"));
+        assert!(text.contains("Valor de cotización por estatus"));
+        assert!(text.contains("Valor de cotización por producto"));
+        assert!(text.contains("Cómo interpretar los valores"));
+        assert!(text.contains("Glosario de indicadores"));
+        assert!(text.contains("Valor de cotización reconocido"));
+        assert!(text.contains("Lead sin valor de cotización"));
+        assert!(text.contains("Valor no reconocido"));
         assert!(text.contains("Página 1 de"));
         assert!(text.contains("Generado localmente"));
         assert!(!text.contains("juan@example.com"));
@@ -1128,9 +1461,33 @@ D,contactado,Pedro,Plan C\n";
         .expect("export pdf");
 
         let text = pdf_text(&result.file_path);
-        assert!(text.contains("No se detectó una columna de valor estimado"));
+        assert!(text.contains("No se detectó una columna de valor de cotización"));
         assert!(text.contains("No se detectó la columna de responsable"));
         assert!(text.contains("Sin columna"));
+        assert!(!text.contains("Leads:"));
+        assert!(!text.contains("Producto"));
+    }
+
+    #[test]
+    fn test_export_report_pdf_many_responsibles_paginates_without_panicking() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut csv = String::from("nombre,estatus,prioridad,origen,medio,producto,responsable\n");
+        for index in 1..=15 {
+            csv.push_str(&format!(
+                "Lead {index},compra,alta,whatsapp,campana,Plan {index},Agente {index:02}\n"
+            ));
+        }
+
+        let result = export_with_format(&temp, &csv, "muchos_responsables", ReportFormat::Pdf)
+            .expect("export pdf");
+        let text = pdf_text(&result.file_path);
+
+        assert!(text.contains("Resumen por responsable"));
+        assert!(text.contains("Detalle por responsable"));
+        assert!(text.contains("Agente 01"));
+        assert!(text.contains("Agente 15"));
+        assert!(text.contains("Página 1 de"));
+        assert!(!text.contains("Lead 1,"));
     }
 
     #[test]
@@ -1152,7 +1509,7 @@ D,contactado,Pedro,Plan C\n";
 
         let text = pdf_text(&result.file_path);
         assert!(text.contains("No hay registros incluidos"));
-        assert!(!text.contains("Valor estimado por estatus"));
+        assert!(!text.contains("Valor de cotización por estatus"));
     }
 
     #[test]

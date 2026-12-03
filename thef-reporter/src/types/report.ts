@@ -12,6 +12,8 @@ export interface ExportReportInput {
   rules: CleaningRules
   delimiter?: string
   outputName: string
+  /** Optional report title shown in the workbook/PDF; empty uses the default. */
+  reportTitle?: string
   /** Per-export folder for the single-file flow; never persisted. */
   outputFolder?: string
   overwrite: boolean
@@ -32,6 +34,7 @@ export interface ExportReportResult {
 export type ExportReportErrorCode =
   | 'fileExists'
   | 'invalidName'
+  | 'invalidTitle'
   | 'folderNotWritable'
   | 'readFailed'
   | 'writeFailed'
@@ -55,6 +58,7 @@ export interface BatchItemState {
 const LEGACY_CODE_MAP: Record<string, ExportReportErrorCode> = {
   FILE_EXISTS: 'fileExists',
   INVALID_NAME: 'invalidName',
+  INVALID_TITLE: 'invalidTitle',
   FOLDER_NOT_WRITABLE: 'folderNotWritable',
   READ_FAILED: 'readFailed',
   WRITE_FAILED: 'writeFailed',

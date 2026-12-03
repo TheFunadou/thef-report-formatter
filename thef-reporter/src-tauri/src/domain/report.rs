@@ -7,10 +7,16 @@ pub const SUMMARY_SHEET: &str = "Resumen";
 pub const COMMERCIAL_SHEET: &str = "Análisis comercial";
 pub const FOLLOW_UP_SHEET: &str = "Seguimiento";
 pub const RAW_SHEET: &str = "Datos RAW";
+pub const GUIDE_SHEET: &str = "Guía de lectura";
 
 pub const MISSING_STATUS_LABEL: &str = "Sin estatus";
 pub const MISSING_LABEL: &str = "Sin dato";
 pub const UNCATALOGUED_LABEL: &str = "Sin catalogar";
+
+/// Title embedded in the generated report when the user leaves the field empty.
+pub const DEFAULT_REPORT_TITLE: &str = "Reporte comercial";
+/// Maximum number of characters accepted for the optional report title.
+pub const MAX_REPORT_TITLE_CHARS: usize = 80;
 
 const MAX_FILE_STEM_CHARS: usize = 100;
 const MAX_ALTERNATIVE_ATTEMPTS: usize = 9999;
@@ -60,6 +66,7 @@ const REFERENCE_DATE_ALIASES: &[(&str, &str)] = &[
 pub enum ReportErrorCode {
     FileExists,
     InvalidName,
+    InvalidTitle,
     FolderNotWritable,
     ReadFailed,
     WriteFailed,
@@ -93,6 +100,14 @@ impl ReportError {
     pub fn invalid_name(message: impl Into<String>) -> Self {
         Self {
             code: ReportErrorCode::InvalidName,
+            message: message.into(),
+            suggested_name: None,
+        }
+    }
+
+    pub fn invalid_title(message: impl Into<String>) -> Self {
+        Self {
+            code: ReportErrorCode::InvalidTitle,
             message: message.into(),
             suggested_name: None,
         }
@@ -148,6 +163,15 @@ impl ReportFormat {
         match self {
             ReportFormat::Xlsx => "Excel",
             ReportFormat::Pdf => "PDF",
+        }
+    }
+
+    /// Maps a stored extension back to the format. Unknown values are treated
+    /// as XLSX so an old or manually edited row never breaks the library.
+    pub fn from_extension(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "pdf" => ReportFormat::Pdf,
+            _ => ReportFormat::Xlsx,
         }
     }
 }
@@ -295,6 +319,41 @@ pub fn normalize_output_name(raw: &str, format: ReportFormat) -> Result<String, 
     }
 
     Ok(format!("{stem}.{}", format.extension()))
+}
+
+/// Normalizes the optional title embedded in the generated report.
+///
+/// An empty or whitespace-only value means "use the default title". Control
+/// characters are replaced with spaces and repeated whitespace is collapsed so
+/// the title can be safely written to the workbook and PDF metadata.
+pub fn normalize_report_title(raw: Option<&str>) -> Result<Option<String>, ReportError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+
+    let sanitized: String = raw
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let normalized = normalize_display(&sanitized);
+
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+
+    if normalized.chars().count() > MAX_REPORT_TITLE_CHARS {
+        return Err(ReportError::invalid_title(format!(
+            "El título del reporte no puede superar los {MAX_REPORT_TITLE_CHARS} caracteres. Acórtalo y vuelve a intentarlo."
+        )));
+    }
+
+    Ok(Some(normalized))
 }
 
 /// Builds the numbered alternative offered when the target file already exists.
@@ -532,6 +591,40 @@ mod tests {
             normalize_output_name("reporte_clientes.pdf", ReportFormat::Xlsx).unwrap(),
             "reporte_clientes.xlsx"
         );
+    }
+
+    #[test]
+    fn normalize_report_title_defaults_empty_values() {
+        assert_eq!(normalize_report_title(None).unwrap(), None);
+        assert_eq!(normalize_report_title(Some("")).unwrap(), None);
+        assert_eq!(normalize_report_title(Some("   ")).unwrap(), None);
+        assert_eq!(normalize_report_title(Some("\t\n")).unwrap(), None);
+    }
+
+    #[test]
+    fn normalize_report_title_collapses_spaces_and_control_characters() {
+        assert_eq!(
+            normalize_report_title(Some("  Reporte   de\tventas\n2026  ")).unwrap(),
+            Some("Reporte de ventas 2026".to_string())
+        );
+    }
+
+    #[test]
+    fn normalize_report_title_accepts_the_maximum_length() {
+        let title = "á".repeat(MAX_REPORT_TITLE_CHARS);
+        assert_eq!(
+            normalize_report_title(Some(&title)).unwrap(),
+            Some(title.clone())
+        );
+    }
+
+    #[test]
+    fn normalize_report_title_rejects_long_titles_with_actionable_error() {
+        let title = "a".repeat(MAX_REPORT_TITLE_CHARS + 1);
+        let error = normalize_report_title(Some(&title)).expect_err("title too long");
+        assert_eq!(error.code, ReportErrorCode::InvalidTitle);
+        assert!(error.message.contains("80 caracteres"));
+        assert!(error.suggested_name.is_none());
     }
 
     #[test]

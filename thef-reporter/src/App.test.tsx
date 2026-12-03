@@ -211,6 +211,7 @@ describe('App Flow & Persistence', () => {
     )
     registerMockCommand('get_dimension_categories', () => [...DEFAULT_STATUS_CATEGORIES])
     registerMockCommand('list_source_files', () => [])
+    registerMockCommand('list_generated_reports', () => [])
 
     render(<App />)
 
@@ -223,8 +224,10 @@ describe('App Flow & Persistence', () => {
     fireEvent.click(within(sidebar).getByRole('button', { name: /Configuración/i }))
     expect(screen.getByText('Configuración de Preferencias')).toBeInTheDocument()
 
-    fireEvent.click(within(sidebar).getByRole('button', { name: /Archivos/i }))
-    expect(screen.getByText('Biblioteca de Archivos')).toBeInTheDocument()
+    fireEvent.click(within(sidebar).getByRole('button', { name: /Biblioteca/i }))
+    expect(screen.getByRole('heading', { name: 'Biblioteca' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: /Fuentes CSV/i })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: /Reportes generados/i })).toBeInTheDocument()
   })
 
   it('updates the theme from the Apariencia settings section', async () => {
@@ -301,5 +304,37 @@ describe('App Flow & Persistence', () => {
 
     expect(screen.getAllByText(suggested).length).toBeGreaterThan(0)
     expect(screen.queryByRole('button', { name: /^Restablecer ruta$/ })).not.toBeInTheDocument()
+  })
+
+  it('opens the updates section with the installed version', async () => {
+    registerOnboardingMocks({})
+    registerMockCommand('get_update_context', () => ({
+      currentVersion: '1.1.0',
+      canAutoInstall: true,
+      supportMessage: null,
+      releaseUrl: 'https://example.com/releases',
+      isDev: false,
+      platform: 'linux',
+    }))
+    registerMockCommand('get_update_preferences', () => ({
+      autoCheck: true,
+      lastCheckedAt: null,
+    }))
+    registerMockCommand('save_update_preferences', () => undefined)
+
+    render(<App />)
+
+    expect(await screen.findByText(/¿Cómo quieres continuar\?/i)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('radio', { name: /Configuración rápida/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Continuar/i }))
+
+    await screen.findByText('Importación y Procesamiento')
+
+    const sidebar = screen.getByRole('complementary', { name: /Navegación principal/i })
+    fireEvent.click(within(sidebar).getByRole('button', { name: /Actualizaciones/i }))
+
+    expect(await screen.findByText('Versión y actualizaciones')).toBeInTheDocument()
+    expect(screen.getByText('v1.1.0')).toBeInTheDocument()
+    expect(screen.getByText('Datos 100% locales')).toBeInTheDocument()
   })
 })

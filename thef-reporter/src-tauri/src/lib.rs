@@ -7,6 +7,11 @@ use commands::csv::{apply_cleaning_rules, get_csv_preview, validate_csv_file};
 use commands::dimensions::{
     get_dimension_categories, reset_dimension_categories, save_dimension_categories,
 };
+use commands::generated_reports::{
+    clean_missing_generated_reports, clear_generated_reports, delete_generated_report,
+    list_generated_reports, open_generated_report, open_source_file,
+    reveal_generated_report_in_folder, reveal_source_file_in_folder,
+};
 use commands::reports::{analyze_csv, export_report, open_report_file, reveal_report_in_folder};
 use commands::settings::{
     complete_onboarding, get_app_settings, get_suggested_export_folder, save_app_settings,
@@ -15,6 +20,9 @@ use commands::settings::{
 use commands::source_files::{
     clean_missing_sources, clear_source_library, delete_source_file, list_source_files,
     register_source_file, relink_source_file, update_source_alias,
+};
+use commands::updates::{
+    get_update_context, get_update_preferences, open_release_page, save_update_preferences,
 };
 use infrastructure::database::Database;
 use state::AppState;
@@ -27,6 +35,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -73,6 +83,18 @@ pub fn run() {
             delete_source_file,
             clean_missing_sources,
             clear_source_library,
+            list_generated_reports,
+            delete_generated_report,
+            clean_missing_generated_reports,
+            clear_generated_reports,
+            open_source_file,
+            reveal_source_file_in_folder,
+            open_generated_report,
+            reveal_generated_report_in_folder,
+            get_update_preferences,
+            save_update_preferences,
+            get_update_context,
+            open_release_page,
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");

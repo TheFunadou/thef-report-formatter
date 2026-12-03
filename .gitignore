@@ -10,6 +10,10 @@ session-*.json
 .DS_Store
 Thumbs.db
 
+# Signing keys must never be committed
+*.key
+*.key.pub
+
 ./src-tauri/target
 dist/
 build/

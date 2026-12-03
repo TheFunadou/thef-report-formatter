@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "thef Reportes",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "identifier": "com.crmreporter.bythef",
   "build": {
     "frontendDist": "../dist",
@@ -33,8 +33,8 @@
     "license": "MIT",
     "licenseFile": "../../LICENSE",
     "category": "Business",
-    "shortDescription": "Reportes comerciales desde CSV, sin conexión.",
-    "longDescription": "Aplicación de escritorio offline para importar exportaciones CSV de CRM, limpiar los datos en memoria y generar reportes XLSX o PDF con métricas comerciales, gráficas y categorías personalizables.",
+    "shortDescription": "Reportes comerciales desde CSV, con datos 100% locales.",
+    "longDescription": "Aplicación de escritorio para importar exportaciones CSV de CRM, limpiar los datos en memoria y generar reportes XLSX o PDF con métricas comerciales, gráficas y categorías personalizables. Los CSV y reportes permanecen en el equipo; solo la comprobación de actualizaciones usa Internet.",
     "copyright": "© 2026 thefunadou",
     "icon": [
       "icons/32x32.png",
@@ -45,6 +45,17 @@
     ],
     "android": {
       "debugApplicationIdSuffix": ".debug"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFBOEM1MkJCQjI1QzVDN0MKUldSOFhGeXl1MUtNR2tGRHJhenFac1hGdTl2WFg0SGtMNHQ0bTlsQ2k0czFML0oyL25JL2pyajIK",
+      "endpoints": [
+        "https://github.com/TheFunadou/thef-report-formatter/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
     }
   }
 }

@@ -12,6 +12,8 @@ import {
 export interface RunBatchExportOptions {
   files: SelectedCsvFile[]
   baseName: string
+  /** Same optional title for every report in the batch. */
+  reportTitle?: string
   format: ReportFormat
   rulesFor: (file: SelectedCsvFile) => CleaningRules
   exportFile: (input: ExportReportInput) => Promise<ExportReportResult>
@@ -139,6 +141,7 @@ export async function runBatchExport(
       path: item.file.path,
       rules: options.rulesFor(item.file),
       outputName: item.outputName,
+      reportTitle: options.reportTitle,
       overwrite: false,
       format: options.format,
     }

@@ -11,6 +11,7 @@ import {
   MinusCircle,
 } from 'lucide-react'
 import type { BatchItemState, BatchItemStatus } from '../../../types/report'
+import type { LibraryTab } from '../../../types/library'
 import { Button } from '../../../components/ui/button'
 import { Badge } from '../../../components/ui/badge'
 import { cn } from '../../../lib/utils'
@@ -22,7 +23,7 @@ interface BatchExportPanelProps {
   onOpenFile: (filePath: string) => void
   onRevealInFolder: (filePath: string) => void
   onOpenSettings: () => void
-  onOpenLibrary?: () => void
+  onOpenLibrary?: (tab?: LibraryTab) => void
 }
 
 const statusLabels: Record<BatchItemStatus, string> = {
@@ -159,8 +160,8 @@ export const BatchExportPanel: React.FC<BatchExportPanelProps> = ({
                       <p className="mt-1 text-[11px] text-ink-600">
                         {item.result.totalRecords} registro
                         {item.result.totalRecords === 1 ? '' : 's'} ·{' '}
-                        {item.result.conversionRecords} conversión
-                        {item.result.conversionRecords === 1 ? '' : 'es'} ·{' '}
+                        {item.result.conversionRecords} venta
+                        {item.result.conversionRecords === 1 ? ' realizada' : 's realizadas'} ·{' '}
                         {item.result.elapsedMs} ms
                       </p>
                       {item.result.warnings.length > 0 && (
@@ -235,11 +236,16 @@ export const BatchExportPanel: React.FC<BatchExportPanelProps> = ({
           {onOpenLibrary && (
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <span>
-                Los CSV procesados se registraron en la biblioteca para volver a usarlos.
+                Los CSV procesados y los reportes generados se registraron en la
+                biblioteca para volver a usarlos.
               </span>
-              <Button variant="ghost" size="sm" onClick={onOpenLibrary}>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => onOpenLibrary('reports')}
+              >
                 <Library className="size-3.5" />
-                Ver biblioteca
+                Ver reportes
               </Button>
             </div>
           )}

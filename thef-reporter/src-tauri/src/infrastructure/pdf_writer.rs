@@ -1,8 +1,14 @@
-use crate::domain::metrics::{DimensionBreakdown, ReportMetrics, share_of_total};
+use crate::domain::metrics::{
+    DimensionBreakdown, ReportMetrics, ResponsibleBucketCount, ResponsibleDetail,
+};
 use crate::domain::report::{
     MISSING_LABEL, MISSING_STATUS_LABEL, ReportError, date_range, detect_date_columns,
 };
 use crate::domain::report_data::ReportData;
+use crate::domain::report_guide::{
+    EMPTY_VALUE_NOTE, INVALID_VALUE_NOTE, ReportGuideFormat, VALID_VALUE_NOTE, build_report_guide,
+    quoted_samples,
+};
 use printpdf::{
     BuiltinFont, Color, LinePoint, Mm, Op, PaintMode, PdfDocument, PdfFontHandle, PdfPage,
     PdfSaveOptions, Point, Polygon, PolygonRing, Pt, Rect, Rgb, TextItem, WindingOrder,
@@ -54,7 +60,7 @@ struct Slice {
 /// The PDF intentionally contains only aggregates: no RAW rows, phone numbers,
 /// emails or names. It is always light-themed, independent of the app theme.
 pub fn build_pdf_report(data: &ReportData<'_>) -> Result<Vec<u8>, ReportError> {
-    let mut builder = PdfReportBuilder::new(data.source_file_name);
+    let mut builder = PdfReportBuilder::new(data.source_file_name, data.report_title);
 
     builder.write_cover(data);
     builder.write_kpi_band(data.metrics);
@@ -96,18 +102,20 @@ pub fn build_pdf_report(data: &ReportData<'_>) -> Result<Vec<u8>, ReportError> {
             MISSING_STATUS_LABEL,
         );
         builder.write_breakdown_table("Leads por prioridad", &data.metrics.priority, MISSING_LABEL);
-
-        builder.write_responsible_section(data.metrics, &responsible_slices);
         builder.write_breakdown_table("Leads por origen", &data.metrics.source, MISSING_LABEL);
         builder.write_breakdown_table("Leads por medio", &data.metrics.medium, MISSING_LABEL);
         builder.write_estimated_value_section(data.metrics);
+
+        builder.write_responsible_section(data.metrics, &responsible_slices);
+        builder.write_responsible_details(data.metrics);
+        builder.write_reading_guide(data.metrics);
     }
 
     builder.write_warnings(data);
     builder.write_closing_note();
 
     let mut warnings = Vec::new();
-    let bytes = builder.finish("Reporte comercial", &mut warnings);
+    let bytes = builder.finish(&mut warnings);
     Ok(bytes)
 }
 
@@ -368,15 +376,17 @@ fn truncate_label(label: &str, max_chars: usize) -> String {
 
 struct PdfReportBuilder<'a> {
     source_file_name: &'a str,
+    report_title: &'a str,
     pages: Vec<Vec<Op>>,
     current: Vec<Op>,
     y: f32,
 }
 
 impl<'a> PdfReportBuilder<'a> {
-    fn new(source_file_name: &'a str) -> Self {
+    fn new(source_file_name: &'a str, report_title: &'a str) -> Self {
         Self {
             source_file_name,
+            report_title,
             pages: Vec::new(),
             current: Vec::new(),
             y: PAGE_HEIGHT - MARGIN,
@@ -416,7 +426,7 @@ impl<'a> PdfReportBuilder<'a> {
         }
     }
 
-    fn finish(mut self, title: &str, _warnings: &mut Vec<String>) -> Vec<u8> {
+    fn finish(mut self, _warnings: &mut Vec<String>) -> Vec<u8> {
         if !self.current.is_empty() {
             self.pages.push(std::mem::take(&mut self.current));
         }
@@ -426,12 +436,13 @@ impl<'a> PdfReportBuilder<'a> {
 
         let total = self.pages.len();
         let source = self.source_file_name.to_string();
+        let header_title = truncate_label(self.report_title, 40);
         for (index, ops) in self.pages.iter_mut().enumerate() {
             if index > 0 {
                 ops.extend(text_ops(
                     MARGIN,
                     PAGE_HEIGHT - 14.0,
-                    &format!("Reporte comercial · {source}"),
+                    &format!("{header_title} · {source}"),
                     7.5,
                     false,
                     MUTED,
@@ -470,7 +481,7 @@ impl<'a> PdfReportBuilder<'a> {
             ));
         }
 
-        let mut document = PdfDocument::new(title);
+        let mut document = PdfDocument::new(self.report_title);
         let pages = self
             .pages
             .into_iter()
@@ -502,10 +513,18 @@ impl<'a> PdfReportBuilder<'a> {
             SIGNAL,
             SIGNAL,
         ));
-        self.text(MARGIN, 267.0, "Reporte comercial", 23.0, true, INK);
+        let title_lines = cover_title_lines(self.report_title);
+        let title_size = if title_lines.len() > 1 { 20.0 } else { 23.0 };
+        self.text(MARGIN, 267.0, &title_lines[0], title_size, true, INK);
+        let meta_top = if let Some(second) = title_lines.get(1) {
+            self.text(MARGIN, 254.0, second, title_size, true, INK);
+            245.0
+        } else {
+            257.0
+        };
         self.text(
             MARGIN,
-            257.0,
+            meta_top,
             &format!("Archivo fuente: {}", data.source_file_name),
             8.5,
             false,
@@ -513,14 +532,14 @@ impl<'a> PdfReportBuilder<'a> {
         );
         self.text(
             MARGIN,
-            251.0,
+            meta_top - 6.0,
             &format!("Generado: {}", data.generated_at),
             8.5,
             false,
             MUTED,
         );
-        self.text(MARGIN, 245.0, &period_text, 8.5, false, MUTED);
-        self.y = 234.0;
+        self.text(MARGIN, meta_top - 12.0, &period_text, 8.5, false, MUTED);
+        self.y = meta_top - 23.0;
     }
 
     fn write_kpi_band(&mut self, metrics: &ReportMetrics) {
@@ -534,7 +553,7 @@ impl<'a> PdfReportBuilder<'a> {
         let estimated_fallback = if metrics.estimated_value.is_none() {
             "Sin columna"
         } else if estimated_sum.is_none() {
-            "Sin datos válidos"
+            "Sin valor de cotización"
         } else {
             ""
         };
@@ -547,19 +566,19 @@ impl<'a> PdfReportBuilder<'a> {
                 (0.945, 0.961, 0.976),
             ),
             (
-                "Conversiones",
+                "Ventas realizadas",
                 Some(format_integer(metrics.conversion_records)),
                 "",
                 (0.925, 0.992, 0.957),
             ),
             (
-                "Tasa de conversión",
+                "Tasa de venta",
                 metrics.conversion_rate.map(format_percent),
                 "Sin datos",
                 (0.937, 0.965, 1.0),
             ),
             (
-                "Valor estimado total",
+                "Valor de cotización total",
                 estimated_sum.map(format_decimal),
                 estimated_fallback,
                 (1.0, 0.984, 0.922),
@@ -584,7 +603,7 @@ impl<'a> PdfReportBuilder<'a> {
     }
 
     fn write_privacy_note(&mut self) {
-        let note = "Una conversión cuenta registros marcados como venta, no unidades vendidas. El valor estimado proviene del CSV y no representa facturación. Este PDF solo incluye datos agregados: no contiene filas individuales ni datos de contacto.";
+        let note = "Una venta realizada cuenta registros marcados como venta, no unidades vendidas. El valor de cotización proviene del CSV y no representa facturación. Este PDF solo incluye datos agregados: no contiene filas individuales ni datos de contacto.";
         self.write_wrapped(MARGIN, CONTENT_WIDTH, note, 7.5, MUTED, 3.8);
         self.y -= 3.0;
     }
@@ -768,12 +787,149 @@ impl<'a> PdfReportBuilder<'a> {
     }
 
     fn write_responsible_section(&mut self, metrics: &ReportMetrics, slices: &[Slice]) {
-        let Some(groups) = metrics.records_by_responsible.as_deref() else {
-            self.section_title("Leads por responsable");
+        self.section_title("Resumen por responsable");
+
+        let details = metrics.responsible_details.as_deref().unwrap_or(&[]);
+        let groups = metrics.records_by_responsible.as_deref().unwrap_or(&[]);
+
+        if details.is_empty() && groups.is_empty() {
+            let note = if metrics.records_by_responsible.is_none() {
+                "No se detectó la columna de responsable; se omitió este cruce."
+            } else {
+                "No hay registros para este cruce con los filtros actuales."
+            };
+            self.write_wrapped(MARGIN, CONTENT_WIDTH, note, 8.0, MUTED, 4.0);
+            self.y -= 3.0;
+            return;
+        }
+
+        let (total_leads, total_conversions) = if details.is_empty() {
+            (
+                groups.iter().map(|group| group.total).sum::<usize>(),
+                groups.iter().map(|group| group.conversions).sum::<usize>(),
+            )
+        } else {
+            (
+                details.iter().map(|detail| detail.total).sum::<usize>(),
+                details
+                    .iter()
+                    .map(|detail| detail.conversions)
+                    .sum::<usize>(),
+            )
+        };
+        let has_estimated = metrics.estimated_value.is_some();
+
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        if details.is_empty() {
+            for group in groups {
+                let mut row = vec![
+                    group.label.clone(),
+                    format_integer(group.total),
+                    format_integer(group.conversions),
+                    format_percent(percent_of(group.conversions as f64, group.total as f64)),
+                    format_percent(percent_of(group.total as f64, total_leads as f64)),
+                    format_percent(percent_of(
+                        group.conversions as f64,
+                        total_conversions as f64,
+                    )),
+                ];
+                if has_estimated {
+                    row.push("Sin datos".to_string());
+                }
+                rows.push(row);
+            }
+        } else {
+            for detail in details {
+                let mut row = vec![
+                    detail.label.clone(),
+                    format_integer(detail.total),
+                    format_integer(detail.conversions),
+                    format_percent(percent_of(detail.conversions as f64, detail.total as f64)),
+                    format_percent(percent_of(detail.total as f64, total_leads as f64)),
+                    format_percent(percent_of(
+                        detail.conversions as f64,
+                        total_conversions as f64,
+                    )),
+                ];
+                if has_estimated {
+                    row.push(
+                        detail
+                            .estimated_value
+                            .as_ref()
+                            .and_then(|estimated| estimated.sum)
+                            .map(format_decimal)
+                            .unwrap_or_else(|| "Sin datos".to_string()),
+                    );
+                }
+                rows.push(row);
+            }
+        }
+
+        let mut total_row = vec![
+            "Total".to_string(),
+            format_integer(total_leads),
+            format_integer(total_conversions),
+            format_percent(percent_of(total_conversions as f64, total_leads as f64)),
+            format_percent(100.0),
+            format_percent(100.0),
+        ];
+        if has_estimated {
+            total_row.push(
+                metrics
+                    .estimated_value
+                    .as_ref()
+                    .and_then(|estimated| estimated.sum)
+                    .map(format_decimal)
+                    .unwrap_or_else(|| "Sin datos".to_string()),
+            );
+        }
+
+        let columns: Vec<(&str, f32, bool)> = if has_estimated {
+            vec![
+                ("Responsable", 38.0, false),
+                ("Leads", 14.0, true),
+                ("Ventas realizadas", 24.0, true),
+                ("Tasa de venta", 19.0, true),
+                ("% leads", 15.0, true),
+                ("% ventas", 16.0, true),
+                ("Valor de cotización", 48.0, true),
+            ]
+        } else {
+            vec![
+                ("Responsable", 50.0, false),
+                ("Leads", 22.0, true),
+                ("Ventas realizadas", 26.0, true),
+                ("Tasa de venta", 20.0, true),
+                ("% leads", 26.0, true),
+                ("% ventas", 30.0, true),
+            ]
+        };
+
+        self.write_table(&columns, &rows, Some(&total_row));
+
+        self.write_wrapped(
+            MARGIN,
+            CONTENT_WIDTH,
+            "La tasa de venta usa los leads de cada responsable. Los porcentajes comparan cada responsable con el total de leads y de ventas realizadas del reporte.",
+            7.5,
+            MUTED,
+            3.8,
+        );
+
+        if !slices.is_empty() {
+            self.write_pie_full("Reparto de leads por responsable", slices);
+        }
+        self.y -= 4.0;
+    }
+
+    fn write_responsible_details(&mut self, metrics: &ReportMetrics) {
+        self.section_title("Detalle por responsable");
+
+        let Some(details) = metrics.responsible_details.as_deref() else {
             self.write_wrapped(
                 MARGIN,
                 CONTENT_WIDTH,
-                "No se detectó la columna de responsable; se omitió este cruce.",
+                "No se detectó la columna de responsable; se omitió el detalle por responsable.",
                 8.0,
                 MUTED,
                 4.0,
@@ -782,12 +938,11 @@ impl<'a> PdfReportBuilder<'a> {
             return;
         };
 
-        self.section_title("Leads por responsable");
-        if groups.is_empty() {
+        if details.is_empty() {
             self.write_wrapped(
                 MARGIN,
                 CONTENT_WIDTH,
-                "No hay registros para este cruce con los filtros actuales.",
+                "No hay registros para el detalle por responsable con los filtros actuales.",
                 8.0,
                 MUTED,
                 4.0,
@@ -796,50 +951,324 @@ impl<'a> PdfReportBuilder<'a> {
             return;
         }
 
-        let total_leads: usize = groups.iter().map(|group| group.total).sum();
-        let total_conversions: usize = groups.iter().map(|group| group.conversions).sum();
-        let rows: Vec<Vec<String>> = groups
+        let total_leads: usize = details.iter().map(|detail| detail.total).sum();
+
+        for detail in details {
+            // Reserve room for the block header, the KPI line and the first
+            // table header so a block never starts at the bottom of a page.
+            self.ensure_space(40.0);
+            let top = self.y;
+            self.add(rect_ops(MARGIN, top - 8.0, CONTENT_WIDTH, 8.0, PAPER, LINE));
+            self.text(MARGIN + 2.0, top - 5.4, &detail.label, 10.5, true, INK);
+            self.y = top - 10.0;
+
+            let kpi = format!(
+                "Leads: {} · Ventas realizadas: {} · Tasa de venta: {} · Participación: {}",
+                format_integer(detail.total),
+                format_integer(detail.conversions),
+                format_percent(percent_of(detail.conversions as f64, detail.total as f64,)),
+                format_percent(percent_of(detail.total as f64, total_leads as f64))
+            );
+            self.write_wrapped(MARGIN, CONTENT_WIDTH, &kpi, 8.0, INK, 4.2);
+
+            if let Some(estimated) = &detail.estimated_value {
+                let estimated_text = format!(
+                    "Valor de cotización: {} · Promedio: {} · Con valor: {} · Sin valor: {} · No reconocidos: {}",
+                    estimated
+                        .sum
+                        .map(format_decimal)
+                        .unwrap_or_else(|| "Sin datos".to_string()),
+                    estimated
+                        .average
+                        .map(format_decimal)
+                        .unwrap_or_else(|| "Sin datos".to_string()),
+                    format_integer(estimated.valid_count),
+                    format_integer(estimated.empty_count),
+                    format_integer(estimated.invalid_count)
+                );
+                self.write_wrapped(MARGIN, CONTENT_WIDTH, &estimated_text, 8.0, INK, 4.2);
+            }
+
+            if detail.conversions == 0 {
+                self.write_wrapped(
+                    MARGIN,
+                    CONTENT_WIDTH,
+                    "Sin ventas realizadas registradas para este responsable; no se inventan valores.",
+                    7.5,
+                    MUTED,
+                    3.8,
+                );
+            }
+
+            self.write_detail_dimension_table("Estatus", &detail.status, detail.total);
+            self.write_detail_dimension_table("Prioridad", &detail.priority, detail.total);
+            self.write_detail_group_table("Producto", &detail.product);
+            self.write_detail_group_table("Origen", &detail.source);
+            self.write_detail_group_table("Medio", &detail.medium);
+            self.write_detail_estimated_table(detail);
+
+            self.y -= 4.0;
+        }
+    }
+
+    fn detail_subtitle(&mut self, title: &str) {
+        // Keep the subtitle attached to the table header and its first rows.
+        self.ensure_space(30.0);
+        self.text(MARGIN, self.y - 3.6, title, 9.5, true, SIGNAL);
+        self.y -= 6.4;
+    }
+
+    fn write_detail_dimension_table(
+        &mut self,
+        title: &str,
+        buckets: &[ResponsibleBucketCount],
+        total: usize,
+    ) {
+        self.detail_subtitle(title);
+
+        if buckets.is_empty() {
+            self.write_wrapped(
+                MARGIN,
+                CONTENT_WIDTH,
+                &format!(
+                    "No se detectó la columna de {} en el CSV; se omitió este desglose.",
+                    title.to_lowercase()
+                ),
+                7.5,
+                MUTED,
+                3.8,
+            );
+            return;
+        }
+
+        let rows: Vec<Vec<String>> = buckets
+            .iter()
+            .filter(|bucket| bucket.total > 0)
+            .map(|bucket| {
+                vec![
+                    bucket.label.clone(),
+                    format_integer(bucket.total),
+                    format_percent(percent_of(bucket.total as f64, total as f64)),
+                ]
+            })
+            .collect();
+
+        if rows.is_empty() {
+            self.write_wrapped(
+                MARGIN,
+                CONTENT_WIDTH,
+                "Sin registros en este desglose para el responsable.",
+                7.5,
+                MUTED,
+                3.8,
+            );
+            return;
+        }
+
+        let total_row = vec![
+            "Total".to_string(),
+            format_integer(total),
+            format_percent(100.0),
+        ];
+        self.write_table(
+            &[
+                ("Categoría", 90.0, false),
+                ("Registros", 42.0, true),
+                ("Porcentaje", 42.0, true),
+            ],
+            &rows,
+            Some(&total_row),
+        );
+        self.y -= 2.0;
+    }
+
+    fn write_detail_group_table(&mut self, title: &str, buckets: &[ResponsibleBucketCount]) {
+        self.detail_subtitle(title);
+
+        if buckets.is_empty() {
+            self.write_wrapped(
+                MARGIN,
+                CONTENT_WIDTH,
+                &format!(
+                    "No se detectó la columna de {} en el CSV; se omitió este desglose.",
+                    title.to_lowercase()
+                ),
+                7.5,
+                MUTED,
+                3.8,
+            );
+            return;
+        }
+
+        let rows: Vec<Vec<String>> = buckets
+            .iter()
+            .filter(|bucket| bucket.total > 0 || bucket.conversions > 0)
+            .map(|bucket| {
+                vec![
+                    bucket.label.clone(),
+                    format_integer(bucket.total),
+                    format_integer(bucket.conversions),
+                ]
+            })
+            .collect();
+
+        if rows.is_empty() {
+            self.write_wrapped(
+                MARGIN,
+                CONTENT_WIDTH,
+                "Sin registros en este desglose para el responsable.",
+                7.5,
+                MUTED,
+                3.8,
+            );
+            return;
+        }
+
+        let total_leads: usize = buckets.iter().map(|bucket| bucket.total).sum();
+        let total_conversions: usize = buckets.iter().map(|bucket| bucket.conversions).sum();
+        let total_row = vec![
+            "Total".to_string(),
+            format_integer(total_leads),
+            format_integer(total_conversions),
+        ];
+        self.write_table(
+            &[
+                (title, 94.0, false),
+                ("Leads", 40.0, true),
+                ("Ventas realizadas", 40.0, true),
+            ],
+            &rows,
+            Some(&total_row),
+        );
+        self.y -= 2.0;
+    }
+
+    fn write_detail_estimated_table(&mut self, detail: &ResponsibleDetail) {
+        self.detail_subtitle("Valor de cotización");
+
+        let Some(estimated) = &detail.estimated_value else {
+            self.write_wrapped(
+                MARGIN,
+                CONTENT_WIDTH,
+                "No se detectó una columna de valor de cotización; se omitió este desglose.",
+                7.5,
+                MUTED,
+                3.8,
+            );
+            return;
+        };
+
+        if detail.estimated_by_status.is_empty() {
+            self.write_wrapped(
+                MARGIN,
+                CONTENT_WIDTH,
+                &format!(
+                    "Sin desglose por estatus. Suma: {} · Con valor: {} · Sin valor: {} · No reconocidos: {}.",
+                    estimated
+                        .sum
+                        .map(format_decimal)
+                        .unwrap_or_else(|| "Sin datos".to_string()),
+                    format_integer(estimated.valid_count),
+                    format_integer(estimated.empty_count),
+                    format_integer(estimated.invalid_count)
+                ),
+                7.5,
+                MUTED,
+                3.8,
+            );
+            return;
+        }
+
+        let rows: Vec<Vec<String>> = detail
+            .estimated_by_status
             .iter()
             .map(|group| {
                 vec![
                     group.label.clone(),
-                    format_integer(group.total),
-                    format_integer(group.conversions),
-                    format_percent(share_of_total(group.total, total_leads) * 100.0),
+                    format_decimal(group.sum.unwrap_or(0.0)),
+                    format_integer(group.valid_count),
+                    format_integer(group.empty_count),
+                    format_integer(group.invalid_count),
                 ]
             })
             .collect();
         let total_row = vec![
             "Total".to_string(),
-            format_integer(total_leads),
-            format_integer(total_conversions),
-            format_percent(share_of_total(total_leads, total_leads) * 100.0),
+            format_decimal(
+                detail
+                    .estimated_by_status
+                    .iter()
+                    .filter_map(|group| group.sum)
+                    .sum(),
+            ),
+            format_integer(
+                detail
+                    .estimated_by_status
+                    .iter()
+                    .map(|group| group.valid_count)
+                    .sum(),
+            ),
+            format_integer(
+                detail
+                    .estimated_by_status
+                    .iter()
+                    .map(|group| group.empty_count)
+                    .sum(),
+            ),
+            format_integer(
+                detail
+                    .estimated_by_status
+                    .iter()
+                    .map(|group| group.invalid_count)
+                    .sum(),
+            ),
         ];
 
         self.write_table(
             &[
-                ("Responsable", 76.0, false),
-                ("Leads", 32.0, true),
-                ("Conversiones", 36.0, true),
-                ("% del total", 30.0, true),
+                ("Estatus", 64.0, false),
+                ("Suma", 40.0, true),
+                ("Con valor", 24.0, true),
+                ("Sin valor", 23.0, true),
+                ("No reconocido", 23.0, true),
             ],
             &rows,
             Some(&total_row),
         );
+        self.y -= 2.0;
+    }
 
+    fn write_reading_guide(&mut self, metrics: &ReportMetrics) {
+        self.section_title("Glosario de indicadores");
         self.write_wrapped(
             MARGIN,
             CONTENT_WIDTH,
-            "El porcentaje representa la participación de cada responsable sobre el total de leads de esta sección.",
+            "Estas definiciones aplican a todos los indicadores del reporte. Los conteos se basan en los registros incluidos después de la limpieza.",
             7.5,
             MUTED,
-            3.5,
+            3.8,
         );
+        self.y -= 2.0;
 
-        if !slices.is_empty() {
-            self.write_pie_full("Reparto de leads por responsable", slices);
+        for entry in build_report_guide(metrics, ReportGuideFormat::Pdf) {
+            // Keep the concept together with at least the first lines of its
+            // explanation instead of leaving an orphan heading at page bottom.
+            self.ensure_space(20.0);
+            self.text(MARGIN, self.y - 3.2, entry.concept, 8.5, true, INK);
+            self.y -= 5.4;
+            self.write_wrapped(MARGIN, CONTENT_WIDTH, &entry.meaning, 7.5, INK, 3.8);
+            self.write_wrapped(
+                MARGIN,
+                CONTENT_WIDTH,
+                &format!("Cálculo: {}", entry.calculation),
+                7.5,
+                MUTED,
+                3.8,
+            );
+            self.y -= 1.8;
         }
-        self.y -= 4.0;
+
+        self.y -= 2.0;
     }
 
     fn write_pie_full(&mut self, title: &str, slices: &[Slice]) {
@@ -880,13 +1309,13 @@ impl<'a> PdfReportBuilder<'a> {
     }
 
     fn write_estimated_value_section(&mut self, metrics: &ReportMetrics) {
-        self.section_title("Valor estimado");
+        self.section_title("Valor de cotización");
 
         let Some(estimated) = &metrics.estimated_value else {
             self.write_wrapped(
                 MARGIN,
                 CONTENT_WIDTH,
-                "No se detectó una columna de valor estimado; se omitió este análisis.",
+                "No se detectó una columna de valor de cotización; se omitió este análisis.",
                 8.0,
                 MUTED,
                 4.0,
@@ -895,8 +1324,17 @@ impl<'a> PdfReportBuilder<'a> {
             return;
         };
 
+        self.write_wrapped(
+            MARGIN,
+            CONTENT_WIDTH,
+            &format!("Columna analizada: «{}».", estimated.column),
+            8.0,
+            INK,
+            4.2,
+        );
+
         let summary = format!(
-            "Suma de valores válidos: {} · Promedio: {} · Válidos: {} · Vacíos: {} · Inválidos: {}",
+            "Suma de valores de los leads: {} · Promedio por lead: {} · Con valor: {} · Sin valor: {} · No reconocidos: {}",
             estimated
                 .sum
                 .map(format_decimal)
@@ -910,13 +1348,41 @@ impl<'a> PdfReportBuilder<'a> {
             format_integer(estimated.invalid_count)
         );
         self.write_wrapped(MARGIN, CONTENT_WIDTH, &summary, 8.0, INK, 4.2);
+        self.y -= 2.0;
+
+        self.ensure_space(12.0);
+        self.text(
+            MARGIN,
+            self.y - 2.0,
+            "Cómo interpretar los valores",
+            9.0,
+            true,
+            INK,
+        );
+        self.y -= 6.2;
+        for note in [VALID_VALUE_NOTE, EMPTY_VALUE_NOTE, INVALID_VALUE_NOTE] {
+            self.write_wrapped(MARGIN, CONTENT_WIDTH, note, 7.5, MUTED, 3.8);
+        }
+        if !estimated.invalid_samples.is_empty() {
+            self.write_wrapped(
+                MARGIN,
+                CONTENT_WIDTH,
+                &format!(
+                    "Ejemplos de valores no reconocidos detectados en el archivo: {}.",
+                    quoted_samples(&estimated.invalid_samples)
+                ),
+                7.5,
+                WARNING,
+                3.8,
+            );
+        }
         self.y -= 3.0;
 
         let Some(by_status) = metrics.estimated_value_by_status.as_deref() else {
             self.write_wrapped(
                 MARGIN,
                 CONTENT_WIDTH,
-                "No se detectó la columna de estatus; se omitió el desglose del valor estimado.",
+                "No se detectó la columna de estatus; se omitió el desglose del valor de cotización por estatus.",
                 8.0,
                 MUTED,
                 4.0,
@@ -929,7 +1395,7 @@ impl<'a> PdfReportBuilder<'a> {
             self.write_wrapped(
                 MARGIN,
                 CONTENT_WIDTH,
-                "No hay registros con estatus para desglosar el valor estimado.",
+                "No hay registros con estatus para desglosar el valor de cotización.",
                 8.0,
                 MUTED,
                 4.0,
@@ -956,12 +1422,12 @@ impl<'a> PdfReportBuilder<'a> {
         });
 
         if !slices.is_empty() {
-            self.write_bar_chart("Valor estimado por estatus", &slices);
+            self.write_bar_chart("Valor de cotización por estatus", &slices);
         } else {
             self.write_wrapped(
                 MARGIN,
                 CONTENT_WIDTH,
-                "No hay valores válidos por estatus; no se dibujó la gráfica.",
+                "No hay valores de cotización por estatus; no se dibujó la gráfica.",
                 8.0,
                 MUTED,
                 4.0,
@@ -1009,9 +1475,9 @@ impl<'a> PdfReportBuilder<'a> {
             &[
                 ("Estatus", 64.0, false),
                 ("Suma", 40.0, true),
-                ("Válidos", 24.0, true),
-                ("Vacíos", 23.0, true),
-                ("Inválidos", 23.0, true),
+                ("Con valor", 24.0, true),
+                ("Sin valor", 23.0, true),
+                ("No reconocido", 23.0, true),
             ],
             &rows,
             Some(&total_row),
@@ -1020,7 +1486,123 @@ impl<'a> PdfReportBuilder<'a> {
         self.write_wrapped(
             MARGIN,
             CONTENT_WIDTH,
-            "Si no hubo valores válidos se muestra 0.00; un valor vacío no se cuenta como cero. La suma usa solo valores numéricos válidos del CSV.",
+            "Si un estatus no tiene valores reconocidos se muestra 0.00 en la suma. La suma y el promedio usan solo valores reconocidos del CSV.",
+            7.5,
+            MUTED,
+            3.8,
+        );
+        self.y -= 4.0;
+
+        self.write_estimated_value_by_product_section(metrics);
+    }
+
+    fn write_estimated_value_by_product_section(&mut self, metrics: &ReportMetrics) {
+        let Some(by_product) = metrics.estimated_value_by_product.as_deref() else {
+            self.write_wrapped(
+                MARGIN,
+                CONTENT_WIDTH,
+                "No se detectó una columna de producto; se omitió el valor de cotización por producto.",
+                8.0,
+                MUTED,
+                4.0,
+            );
+            self.y -= 3.0;
+            return;
+        };
+
+        if by_product.is_empty() {
+            self.write_wrapped(
+                MARGIN,
+                CONTENT_WIDTH,
+                "No hay registros con producto para desglosar el valor de cotización.",
+                8.0,
+                MUTED,
+                4.0,
+            );
+            self.y -= 3.0;
+            return;
+        }
+
+        self.section_title("Valor de cotización por producto");
+
+        let slices = group_slices(
+            by_product
+                .iter()
+                .filter_map(|group| {
+                    group.sum.map(|sum| Slice {
+                        label: group.label.clone(),
+                        value: sum,
+                        color: parse_hex_color(&group.color_hex),
+                    })
+                })
+                .collect(),
+        );
+
+        if !slices.is_empty() {
+            self.write_bar_chart("Valor de cotización por producto", &slices);
+        } else {
+            self.write_wrapped(
+                MARGIN,
+                CONTENT_WIDTH,
+                "No hay valores de cotización por producto; no se dibujó la gráfica.",
+                8.0,
+                MUTED,
+                4.0,
+            );
+            self.y -= 3.0;
+        }
+
+        let rows: Vec<Vec<String>> = by_product
+            .iter()
+            .map(|group| {
+                vec![
+                    group.label.clone(),
+                    format_decimal(group.sum.unwrap_or(0.0)),
+                    format_integer(group.valid_count),
+                    format_integer(group.empty_count),
+                    format_integer(group.invalid_count),
+                ]
+            })
+            .collect();
+        let total_row = vec![
+            "Total".to_string(),
+            format_decimal(by_product.iter().filter_map(|group| group.sum).sum()),
+            format_integer(
+                by_product
+                    .iter()
+                    .map(|group| group.valid_count)
+                    .sum::<usize>(),
+            ),
+            format_integer(
+                by_product
+                    .iter()
+                    .map(|group| group.empty_count)
+                    .sum::<usize>(),
+            ),
+            format_integer(
+                by_product
+                    .iter()
+                    .map(|group| group.invalid_count)
+                    .sum::<usize>(),
+            ),
+        ];
+
+        self.write_table(
+            &[
+                ("Producto", 64.0, false),
+                ("Suma", 40.0, true),
+                ("Con valor", 24.0, true),
+                ("Sin valor", 23.0, true),
+                ("No reconocido", 23.0, true),
+            ],
+            &rows,
+            Some(&total_row),
+        );
+
+        self.write_wrapped(
+            MARGIN,
+            CONTENT_WIDTH,
+            "Los leads sin producto se agrupan en «Sin producto». La suma de los productos coincide con el total del reporte.",
             7.5,
             MUTED,
             3.8,
@@ -1234,6 +1816,31 @@ impl<'a> PdfReportBuilder<'a> {
             3.8,
         );
     }
+}
+
+fn cover_title_lines(title: &str) -> Vec<String> {
+    let lines = wrap_text(title, 40);
+    if lines.len() <= 2 {
+        return lines
+            .into_iter()
+            .map(|line| truncate_label(&line, 40))
+            .collect();
+    }
+
+    let mut second = lines[1].clone();
+    for word in lines[2..].join(" ").split_whitespace() {
+        if second.chars().count() + 1 + word.chars().count() <= 39 {
+            second.push(' ');
+            second.push_str(word);
+        } else {
+            break;
+        }
+    }
+    if second.chars().count() < 39 {
+        second.push('…');
+    }
+
+    vec![lines[0].clone(), second]
 }
 
 fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {

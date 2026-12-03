@@ -1,11 +1,11 @@
 [package]
 name = "app"
-version = "0.1.0"
+version = "1.1.0"
 description = "Generador local de reportes comerciales a partir de exportaciones CSV de CRM."
 authors = ["thefunadou"]
 license = "MIT"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.94"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -24,6 +24,8 @@ tauri = { version = "2.12.7", features = [] }
 tauri-plugin-log = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 thiserror = "2.0"
 csv = "1.3"

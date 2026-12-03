@@ -5,14 +5,16 @@ import {
   Settings,
   ChevronLeft,
   ChevronRight,
+  RefreshCw,
   ShieldCheck,
   X,
 } from 'lucide-react'
 import { cn } from '../../lib/utils'
 import type { Theme } from '../../lib/theme'
+import type { UpdateStatusSummary } from '../../types/updates'
 import { ThemeToggle } from './ThemeToggle'
 
-export type NavSection = 'home' | 'files' | 'settings'
+export type NavSection = 'home' | 'files' | 'settings' | 'updates'
 
 interface AppSidebarProps {
   activeSection: NavSection
@@ -23,6 +25,47 @@ interface AppSidebarProps {
   onCloseMobile?: () => void
   theme: Theme
   onToggleTheme: () => void
+  updateStatus?: UpdateStatusSummary
+}
+
+function hasUpdateIndicator(status?: UpdateStatusSummary): boolean {
+  return status?.status === 'available' || status?.status === 'ready'
+}
+
+function updateStatusLabel(status?: UpdateStatusSummary): string {
+  switch (status?.status) {
+    case 'checking':
+      return 'Buscando actualizaciones…'
+    case 'available':
+      return `Actualización v${status.availableVersion ?? ''}`
+    case 'downloading':
+      return status.progressPercent !== null
+        ? `Descargando… ${status.progressPercent}%`
+        : 'Descargando…'
+    case 'ready':
+      return 'Reiniciar para actualizar'
+    case 'up-to-date':
+      return 'Todo actualizado'
+    default:
+      return 'Actualizaciones'
+  }
+}
+
+function updateStatusDetail(status?: UpdateStatusSummary): string {
+  switch (status?.status) {
+    case 'checking':
+      return 'Consulta en curso'
+    case 'available':
+      return 'Disponible para instalar'
+    case 'downloading':
+      return 'Actualización en curso'
+    case 'ready':
+      return 'Nueva versión instalada'
+    case 'up-to-date':
+      return status.installedVersion ? `Versión v${status.installedVersion}` : 'Versión reciente'
+    default:
+      return status?.installedVersion ? `Versión v${status.installedVersion}` : 'Buscar y revisar'
+  }
 }
 
 export const AppSidebar: React.FC<AppSidebarProps> = ({
@@ -34,6 +77,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
   onCloseMobile,
   theme,
   onToggleTheme,
+  updateStatus,
 }) => {
   const navItems = [
     {
@@ -44,8 +88,8 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
     },
     {
       id: 'files' as NavSection,
-      label: 'Archivos',
-      description: 'Fuentes recientes',
+      label: 'Biblioteca',
+      description: 'Fuentes y reportes',
       icon: FolderOpen,
     },
     {
@@ -181,6 +225,51 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
         </div>
       )}
 
+      {/* Updates */}
+      <div className="relative border-t border-white/[0.08] p-2.5">
+        <button
+          type="button"
+          onClick={() => onSelectSection('updates')}
+          className={cn(
+            'group relative flex w-full items-center gap-3 rounded-md px-2.5 py-2 text-left transition-colors',
+            activeSection === 'updates'
+              ? 'bg-white/[0.07] text-white'
+              : 'text-white/60 hover:bg-white/[0.04] hover:text-white'
+          )}
+          title={isCollapsed ? 'Actualizaciones' : undefined}
+          aria-current={activeSection === 'updates' ? 'page' : undefined}
+        >
+          <span className="relative shrink-0">
+            <RefreshCw
+              className={cn(
+                'size-[18px]',
+                updateStatus?.status === 'checking' && 'animate-spin',
+                activeSection === 'updates'
+                  ? 'text-signal-200'
+                  : 'text-white/40 group-hover:text-white/70'
+              )}
+              strokeWidth={1.8}
+            />
+            {hasUpdateIndicator(updateStatus) && (
+              <span
+                className="absolute -right-1 -top-1 size-2 rounded-full bg-signal-300 ring-2 ring-ink-950"
+                aria-hidden="true"
+              />
+            )}
+          </span>
+          {!isCollapsed && (
+            <span className="flex min-w-0 flex-col">
+              <span className="text-[13px] font-medium leading-tight">
+                {updateStatusLabel(updateStatus)}
+              </span>
+              <span className="truncate text-[11px] leading-tight text-white/35">
+                {updateStatusDetail(updateStatus)}
+              </span>
+            </span>
+          )}
+        </button>
+      </div>
+
       {/* Theme */}
       <div className="relative border-t border-white/[0.08] p-2.5">
         <ThemeToggle
@@ -194,16 +283,16 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
       {/* Offline note */}
       <div className="relative border-t border-white/[0.08] p-3">
         {isCollapsed ? (
-          <div className="flex justify-center" title="Modo 100% offline">
+          <div className="flex justify-center" title="Datos 100% locales; solo las actualizaciones usan Internet">
             <ShieldCheck className="size-4 text-signal-300" />
           </div>
         ) : (
           <div className="flex items-start gap-2 rounded-md bg-white/[0.04] px-2.5 py-2">
             <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-signal-300" />
             <div className="min-w-0">
-              <p className="text-[11px] font-medium text-white/70">Modo 100% offline</p>
+              <p className="text-[11px] font-medium text-white/70">Datos 100% locales</p>
               <p className="text-[10px] leading-4 text-white/35">
-                Tus CSV y reportes nunca salen del equipo.
+                Solo la comprobación de actualizaciones usa Internet.
               </p>
             </div>
           </div>

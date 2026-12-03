@@ -1,29 +1,31 @@
 # ThefReportes
 
-**Aplicación de escritorio offline para convertir exportaciones CSV de un CRM en reportes comerciales en Excel o PDF.**
+**Aplicación de escritorio con datos locales para convertir exportaciones CSV de un CRM en reportes comerciales en Excel o PDF.**
 
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-2ea44f.svg)](LICENSE)
 [![Tauri 2](https://img.shields.io/badge/Tauri-2.x-24C8DB?logo=tauri&logoColor=white)](https://tauri.app)
 [![React 19](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev)
-[![Rust](https://img.shields.io/badge/Rust-1.90-000000?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/Rust-1.94-000000?logo=rust&logoColor=white)](https://www.rust-lang.org)
 
 > **Estado:** MVP funcional. Se aceptan forks, reportes de errores y contribuciones.
 
 thef Reportes nace para eliminar la limpieza manual de exportaciones de CRM. La aplicación importa uno o varios CSV, aplica reglas de limpieza en memoria, calcula métricas comerciales y genera un libro XLSX completo o un PDF ejecutivo. Todo ocurre en la computadora del usuario: no hay servidor, API remota ni telemetría.
 
-La aplicación de escritorio vive en [`thef-report-formatter/`](thef-report-formatter/). Consulta su [README técnico](thef-report-formatter/README.md) para detalles de desarrollo y compilación.
+La aplicación de escritorio vive en [`thef-reporter/`](thef-reporter/). Consulta su [README técnico](thef-reporter/README.md) para detalles de desarrollo y compilación.
 
 ## Características
 
 - **Importación flexible:** selecciona archivos con el diálogo nativo o arrástralos sobre la ventana.
 - **Flujo automático:** un CSV genera un reporte individual; dos o más se procesan como lote con un reporte independiente por archivo.
 - **Limpieza reversible:** filtra fechas, excluye filas vacías o inválidas, elimina duplicados y aplica reglas por estatus sin modificar el CSV original.
-- **Categorías personalizables:** estatus, prioridad, origen y medio con etiquetas, colores y marca de conversión.
-- **Reportes XLSX:** resumen, análisis comercial, seguimiento y datos RAW con tablas, filtros y gráficas.
-- **PDF ejecutivo:** KPIs, gráficas vectoriales y tablas agregadas, sin filas RAW ni datos de contacto.
-- **Biblioteca local:** registra los CSV procesados, conserva alias y permite revincular archivos movidos.
+- **Categorías personalizables:** estatus, prioridad, origen y medio con etiquetas, colores y marca de venta realizada.
+- **Reportes XLSX:** resumen, análisis comercial, seguimiento y datos RAW con tablas, filtros y gráficas; incluye filtro dinámico por responsable sin macros.
+- **Guía integrada:** una hoja **Guía de lectura** y un glosario en el PDF explican qué significan los indicadores, las conversiones, los valores válidos, vacíos e inválidos, y las categorías «Sin dato» y «Sin catalogar».
+- **PDF ejecutivo:** KPIs, gráficas vectoriales, comparativo por responsable y detalle completo por persona, sin filas RAW ni datos de contacto.
+- **Biblioteca local:** registra los CSV procesados y los reportes generados, conserva alias y permite abrir archivos o revincular fuentes movidas.
 - **Apertura directa:** abre el reporte generado o muestra su carpeta desde la aplicación.
-- **Experiencia local:** tema claro/oscuro, vista previa paginada, textos en español de México y funcionamiento 100 % offline.
+- **Actualizaciones integradas:** comprueba si hay una versión nueva, muestra un aviso global, descarga e instala paquetes firmados y permite reiniciar desde la interfaz. La comprobación automática se puede desactivar.
+- **Experiencia local:** tema claro/oscuro, vista previa paginada, textos en español de México y datos 100 % locales; solo la comprobación de actualizaciones usa Internet.
 
 ## Stack
 
@@ -38,7 +40,7 @@ La aplicación de escritorio vive en [`thef-report-formatter/`](thef-report-form
 ## Requisitos
 
 - **Node.js** 22 o superior y **pnpm**.
-- **Rust** 1.90 o superior.
+- **Rust** 1.94 o superior.
 - Dependencias de Tauri v2 para el sistema operativo: WebKitGTK en Linux, WebView2 en Windows o WebKit en macOS. Consulta los [requisitos de Tauri](https://v2.tauri.app/start/prerequisites/).
 
 ## Inicio rápido
@@ -73,14 +75,15 @@ La interfaz web no tiene acceso a los comandos locales de Tauri; usa `pnpm tauri
 | `cargo fmt --manifest-path src-tauri/Cargo.toml --check` | Verificación de formato Rust |
 | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` | Análisis estático de Rust |
 | `pnpm tauri build` | Compilación de la aplicación y sus instaladores |
+| `pnpm build:release` | Compilación firmada con artefactos de actualización (requiere la llave privada) |
 
-Los artefactos de escritorio se generan en `thef-report-formatter/src-tauri/target/release/bundle/` (DEB, RPM y AppImage en Linux; MSI/NSIS en Windows; DMG/app en macOS).
+Los artefactos de escritorio se generan en `thef-reporter/src-tauri/target/release/bundle/` (DEB, RPM y AppImage en Linux; MSI/NSIS en Windows; DMG/app en macOS).
 
 ## Estructura del repositorio
 
 ```text
 .
-├── thef-report-formatter/       Aplicación Tauri + React
+├── thef-reporter/                 Aplicación Tauri + React
 │   ├── src/                       Interfaz, componentes y lógica de presentación
 │   ├── src-tauri/                 Comandos Tauri, dominio Rust e infraestructura
 │   ├── README.md                  Guía técnica de la aplicación
@@ -94,7 +97,8 @@ La UI no calcula métricas comerciales ni accede a rutas arbitrarias: los comand
 
 ## Privacidad y datos locales
 
-- **No hay backend, API remota ni telemetría.** La aplicación funciona sin conexión a Internet.
+- **No hay backend, API remota ni telemetría.** Todo el procesamiento de CSV y reportes ocurre sin conexión a Internet.
+- **Única función en línea:** la comprobación de actualizaciones consulta el manifiesto público de GitHub Releases y, si el usuario lo acepta, descarga el paquete firmado. No se envían CSV, reportes, rutas ni datos de contacto.
 - La base SQLite se guarda en el directorio de datos administrado por Tauri.
 - SQLite contiene preferencias, categorías comerciales y metadatos de la biblioteca; **no** almacena los CSV completos.
 - Los archivos CSV originales nunca se modifican: la limpieza se aplica en memoria.

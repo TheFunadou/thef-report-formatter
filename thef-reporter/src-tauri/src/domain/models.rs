@@ -1,3 +1,4 @@
+use crate::domain::report::ReportFormat;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,6 +51,33 @@ pub struct AppSettings {
     pub theme: Theme,
 }
 
+/// User preferences for the background update check.
+///
+/// `auto_check` defaults to `true` for new and existing installations so the
+/// application can announce a new release without requiring a manual check.
+/// `last_checked_at` is persisted in RFC 3339 format and is informational only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePreferences {
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    #[serde(default)]
+    pub last_checked_at: Option<String>,
+}
+
+impl Default for UpdatePreferences {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            last_checked_at: None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CsvFileMetadata {
@@ -81,6 +109,27 @@ pub struct SourceFileItem {
     pub last_seen_at: Option<String>,
     pub file_size: Option<u64>,
     pub modified_at: Option<String>,
+    pub is_available: bool,
+}
+
+/// One generated XLSX/PDF tracked by the local library.
+///
+/// Only metadata is persisted; the report file stays in the export folder and
+/// `is_available` is recomputed from the filesystem every time it is listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedReportItem {
+    pub id: String,
+    pub source_route: String,
+    pub source_file_name: String,
+    pub report_route: String,
+    pub report_file_name: String,
+    pub folder: String,
+    pub format: ReportFormat,
+    pub total_records: usize,
+    pub conversion_records: usize,
+    pub generated_at: String,
+    pub file_size: Option<u64>,
     pub is_available: bool,
 }
 

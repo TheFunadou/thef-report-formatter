@@ -216,7 +216,7 @@ export const StepDimensionEditor: React.FC<StepDimensionEditorProps> = ({
                 </th>
                 <th className="px-4 py-2.5 text-center font-semibold">Color</th>
                 {supportsConversion && (
-                  <th className="px-4 py-2.5 text-center font-semibold">Conversión</th>
+                  <th className="px-4 py-2.5 text-center font-semibold">Venta</th>
                 )}
                 <th className="px-4 py-2.5 text-right font-semibold">Acciones</th>
               </tr>

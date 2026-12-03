@@ -1,20 +1,25 @@
 use crate::domain::metrics::{
-    CategoryCount, DimensionBreakdown, GroupBreakdown, GroupCount, ReportMetrics, share_of_total,
+    DimensionBreakdown, GroupBreakdown, GroupCount, ReportMetrics, ResponsibleDetail,
+    share_of_total,
 };
 use crate::domain::normalization::normalize_header;
 use crate::domain::report::{
-    COMMERCIAL_SHEET, DateColumn, FOLLOW_UP_SHEET, MISSING_LABEL, MISSING_STATUS_LABEL, RAW_SHEET,
-    ReportError, SUMMARY_SHEET, date_range, detect_contact_columns, detect_date_columns,
-    dimension_bucket, dimension_label, parse_date,
+    COMMERCIAL_SHEET, DateColumn, FOLLOW_UP_SHEET, GUIDE_SHEET, MISSING_LABEL,
+    MISSING_STATUS_LABEL, RAW_SHEET, ReportError, SUMMARY_SHEET, date_range,
+    detect_contact_columns, detect_date_columns, dimension_bucket, dimension_label, parse_date,
 };
 use crate::domain::report_data::ReportData;
+use crate::domain::report_guide::{
+    EMPTY_VALUE_NOTE, INVALID_VALUE_NOTE, ReportGuideFormat, VALID_VALUE_NOTE, build_report_guide,
+    quoted_samples,
+};
 use chrono::NaiveDate;
 use rust_xlsxwriter::{
     Chart, ChartDataLabel, ChartDataLabelPosition, ChartFormat, ChartLegendPosition,
-    ChartSolidFill, ChartType, Color, Format, FormatAlign, FormatBorder, Table, TableColumn,
-    Workbook, Worksheet, XlsxError,
+    ChartSolidFill, ChartType, Color, ConditionalFormatFormula, DataValidation,
+    DataValidationErrorStyle, DocProperties, Format, FormatAlign, FormatBorder, Formula, Table,
+    TableColumn, Workbook, Worksheet, XlsxError,
 };
-use std::cmp::Ordering;
 use std::collections::HashSet;
 
 const SIGNAL_COLOR: u32 = 0x14624C;
@@ -25,12 +30,19 @@ const WARNING_COLOR: u32 = 0x92400E;
 const DANGER_COLOR: u32 = 0xB91C1C;
 const CHART_WIDTH: u32 = 430;
 const CHART_HEIGHT: u32 = 250;
-const CHART_DATA_SHEET: &str = "Auxiliar de gráficas";
-const MAX_PIE_SLICES: usize = 10;
+const FILTER_SHEET: &str = "Base de filtro";
+const SELECTOR_ROW: u32 = 5;
+const SELECTOR_COL: u16 = 1;
+const ALL_RESPONSIBLES: &str = "Todos";
 
-/// One KPI tile: label, optional number, fallback text, fill color and Excel
-/// number format.
-type KpiTile<'a> = (&'a str, Option<f64>, Option<&'a str>, u32, &'a str);
+enum KpiValue<'a> {
+    Number(f64),
+    Text(&'a str),
+    Formula { formula: String, cached: String },
+}
+
+/// One KPI tile: label, value, fill color and Excel number format.
+type KpiTile<'a> = (&'a str, KpiValue<'a>, u32, &'a str);
 
 /// Deterministic categorical palette for charts whose categories are not
 /// configured with colors (agents/responsibles).
@@ -47,254 +59,421 @@ impl From<XlsxError> for ReportError {
 
 /// Builds the full workbook in memory so the command can write it atomically.
 pub fn build_report(data: &ReportData<'_>) -> Result<Vec<u8>, ReportError> {
-    let charts = ChartData::from_metrics(data.metrics);
-    let ranges = chart_ranges(&charts);
+    let filter = FilterContext::from_metrics(data.metrics);
 
     let mut workbook = Workbook::new();
-    write_summary(&mut workbook, data, &charts, &ranges)?;
-    write_commercial_analysis(&mut workbook, data, &charts, &ranges)?;
+    workbook.set_properties(&DocProperties::new().set_title(data.report_title));
+    write_summary(&mut workbook, data, filter.as_ref())?;
+    write_commercial_analysis(&mut workbook, data, filter.as_ref())?;
     write_follow_up(&mut workbook, data)?;
     write_raw_data(&mut workbook, data)?;
+    write_reading_guide(&mut workbook, data.metrics)?;
 
-    // The helper sheet is fully hidden and only stores the aggregated series
-    // that feed the charts. It is added last so the visible sheet order stays
-    // Resumen, Análisis comercial, Seguimiento and Datos RAW.
-    if !charts.is_empty() {
-        write_chart_data(&mut workbook, &charts)?;
+    // The hidden filter sheet is added last so the visible sheet order stays
+    // Resumen, Análisis comercial, Seguimiento, Datos RAW and Guía de lectura.
+    // It only exists when the CSV has a responsible column with rows.
+    if let Some(filter) = &filter {
+        write_filter_sheet(&mut workbook, data.metrics, filter)?;
+        let last_row = filter.layout.last_data_row + 1;
+        workbook.define_name(
+            "ListaResponsables",
+            &format!("='{FILTER_SHEET}'!$A$2:$A${last_row}"),
+        )?;
+        workbook.define_name(
+            "ResponsableSeleccionado",
+            &format!(
+                "='{SUMMARY_SHEET}'!${}${}",
+                column_name(SELECTOR_COL),
+                SELECTOR_ROW + 1
+            ),
+        )?;
     }
 
     Ok(workbook.save_to_buffer()?)
 }
 
-#[derive(Debug, Clone)]
-struct Slice {
-    label: String,
-    value: f64,
-    color: Color,
+struct FilterContext {
+    layout: FilterLayout,
 }
 
-#[derive(Debug, Default)]
-struct PieData {
-    title: &'static str,
-    slices: Vec<Slice>,
-}
-
-#[derive(Debug, Default)]
-struct ChartData {
-    status: PieData,
-    priority: PieData,
-    responsible: Option<PieData>,
-    estimated_by_status: Option<Vec<Slice>>,
-}
-
-impl ChartData {
-    fn from_metrics(metrics: &ReportMetrics) -> Self {
-        let status = PieData {
-            title: "Estatus",
-            slices: pie_slices_from_breakdown(&metrics.status),
-        };
-        let priority = PieData {
-            title: "Prioridad",
-            slices: pie_slices_from_breakdown(&metrics.priority),
-        };
-
-        let responsible = metrics
-            .records_by_responsible
-            .as_ref()
-            .map(|groups| PieData {
-                title: "Responsable",
-                slices: group_pie_slices(
-                    groups
-                        .iter()
-                        .enumerate()
-                        .map(|(index, group)| Slice {
-                            label: group.label.clone(),
-                            value: group.total as f64,
-                            color: Color::RGB(AGENT_PALETTE[index % AGENT_PALETTE.len()]),
-                        })
-                        .collect(),
-                ),
-            });
-
-        let estimated_by_status = metrics.estimated_value_by_status.as_ref().map(|groups| {
-            let mut slices: Vec<Slice> = groups
-                .iter()
-                .filter_map(|group| {
-                    group.sum.map(|sum| Slice {
-                        label: group.label.clone(),
-                        value: sum,
-                        color: parse_hex_color(&group.color_hex),
-                    })
-                })
-                .collect();
-            slices.sort_by(|left, right| {
-                right
-                    .value
-                    .partial_cmp(&left.value)
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| left.label.cmp(&right.label))
-            });
-            slices
-        });
-
-        Self {
-            status,
-            priority,
-            responsible,
-            estimated_by_status,
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.status.slices.is_empty()
-            && self.priority.slices.is_empty()
-            && self
-                .responsible
-                .as_ref()
-                .is_none_or(|pie| pie.slices.is_empty())
-            && self
-                .estimated_by_status
-                .as_ref()
-                .is_none_or(|slices| slices.is_empty())
-    }
-}
-
-fn pie_slices_from_breakdown(breakdown: &DimensionBreakdown) -> Vec<Slice> {
-    group_pie_slices(
-        breakdown
-            .buckets
-            .iter()
-            .filter(|bucket| bucket.count > 0)
-            .map(|bucket| Slice {
-                label: bucket.label.clone(),
-                value: bucket.count as f64,
-                color: parse_hex_color(&bucket.color_hex),
-            })
-            .collect(),
-    )
-}
-
-/// Sorts pie slices from largest to smallest and groups the smallest ones into
-/// a single "Otras" slice when there are more than ten categories. Only the
-/// chart is grouped; the tables keep every category untouched.
-fn group_pie_slices(mut slices: Vec<Slice>) -> Vec<Slice> {
-    slices.sort_by(|left, right| {
-        right
-            .value
-            .partial_cmp(&left.value)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| left.label.cmp(&right.label))
-    });
-
-    if slices.len() > MAX_PIE_SLICES {
-        let others: f64 = slices[MAX_PIE_SLICES - 1..]
-            .iter()
-            .map(|slice| slice.value)
-            .sum();
-        slices.truncate(MAX_PIE_SLICES - 1);
-        slices.push(Slice {
-            label: "Otras".to_string(),
-            value: others,
-            color: Color::RGB(NEUTRAL_FILL),
-        });
-    }
-
-    slices
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ChartRange {
-    first_row: u32,
-    last_row: u32,
-}
-
-#[derive(Debug, Default)]
-struct ChartRanges {
-    status: Option<ChartRange>,
-    priority: Option<ChartRange>,
-    responsible: Option<ChartRange>,
-    estimated_by_status: Option<ChartRange>,
-}
-
-fn chart_ranges(charts: &ChartData) -> ChartRanges {
-    let mut row = 0u32;
-    let mut next = |len: usize| -> Option<ChartRange> {
-        if len == 0 {
+impl FilterContext {
+    fn from_metrics(metrics: &ReportMetrics) -> Option<Self> {
+        let details = metrics.responsible_details.as_ref()?;
+        if details.is_empty() {
             return None;
         }
-        let first_row = row + 1;
-        let last_row = first_row + len as u32 - 1;
-        row = last_row + 2;
-        Some(ChartRange {
-            first_row,
-            last_row,
-        })
-    };
 
-    let status = next(charts.status.slices.len());
-    let priority = next(charts.priority.slices.len());
-    let responsible = next(
-        charts
-            .responsible
-            .as_ref()
-            .map(|pie| pie.slices.len())
-            .unwrap_or(0),
-    );
-    let estimated_by_status = next(
-        charts
-            .estimated_by_status
+        let layout = FilterLayout::new(metrics, details)?;
+        Some(Self { layout })
+    }
+}
+
+/// Column layout of the hidden aggregate sheet. Every dimension keeps the same
+/// order as the visible tables so formulas can reference a column by index.
+struct FilterLayout {
+    responsible_col: u16,
+    leads_col: u16,
+    conversions_col: u16,
+    estimated_sum_col: u16,
+    estimated_valid_col: u16,
+    estimated_empty_col: u16,
+    estimated_invalid_col: u16,
+    status_cols: Vec<u16>,
+    priority_cols: Vec<u16>,
+    priority_conversion_cols: Vec<u16>,
+    source_cols: Vec<u16>,
+    source_conversion_cols: Vec<u16>,
+    medium_cols: Vec<u16>,
+    medium_conversion_cols: Vec<u16>,
+    product_cols: Vec<u16>,
+    product_conversion_cols: Vec<u16>,
+    estimated_status_sum_cols: Vec<u16>,
+    estimated_status_valid_cols: Vec<u16>,
+    estimated_status_empty_cols: Vec<u16>,
+    estimated_status_invalid_cols: Vec<u16>,
+    estimated_product_sum_cols: Vec<u16>,
+    estimated_product_valid_cols: Vec<u16>,
+    estimated_product_empty_cols: Vec<u16>,
+    estimated_product_invalid_cols: Vec<u16>,
+    last_column: u16,
+    /// Zero-based row index of the last responsible row on the hidden sheet.
+    last_data_row: u32,
+}
+
+fn allocate_columns(start: &mut u16, count: usize) -> Vec<u16> {
+    let first = *start;
+    *start += count as u16;
+    (0..count as u16).map(|offset| first + offset).collect()
+}
+
+impl FilterLayout {
+    fn new(metrics: &ReportMetrics, details: &[ResponsibleDetail]) -> Option<Self> {
+        let first_detail = details.first()?;
+        let mut col = 0u16;
+
+        let responsible_col = allocate_columns(&mut col, 1)[0];
+        let leads_col = allocate_columns(&mut col, 1)[0];
+        let conversions_col = allocate_columns(&mut col, 1)[0];
+        let estimated_sum_col = allocate_columns(&mut col, 1)[0];
+        let estimated_valid_col = allocate_columns(&mut col, 1)[0];
+        let estimated_empty_col = allocate_columns(&mut col, 1)[0];
+        let estimated_invalid_col = allocate_columns(&mut col, 1)[0];
+
+        let status_cols = allocate_columns(&mut col, metrics.status.buckets.len());
+        let priority_cols = allocate_columns(&mut col, metrics.priority.buckets.len());
+        let priority_conversion_cols = allocate_columns(&mut col, metrics.priority.buckets.len());
+        let source_cols = allocate_columns(&mut col, metrics.source.buckets.len());
+        let source_conversion_cols = allocate_columns(&mut col, metrics.source.buckets.len());
+        let medium_cols = allocate_columns(&mut col, metrics.medium.buckets.len());
+        let medium_conversion_cols = allocate_columns(&mut col, metrics.medium.buckets.len());
+        let product_cols = allocate_columns(&mut col, first_detail.product.len());
+        let product_conversion_cols = allocate_columns(&mut col, first_detail.product.len());
+
+        let estimated_status_count = metrics
+            .estimated_value_by_status
             .as_ref()
             .map(Vec::len)
-            .unwrap_or(0),
-    );
+            .unwrap_or(0);
+        let estimated_status_sum_cols = allocate_columns(&mut col, estimated_status_count);
+        let estimated_status_valid_cols = allocate_columns(&mut col, estimated_status_count);
+        let estimated_status_empty_cols = allocate_columns(&mut col, estimated_status_count);
+        let estimated_status_invalid_cols = allocate_columns(&mut col, estimated_status_count);
 
-    ChartRanges {
-        status,
-        priority,
-        responsible,
-        estimated_by_status,
+        let estimated_product_count = metrics
+            .estimated_value_by_product
+            .as_ref()
+            .map(Vec::len)
+            .unwrap_or(0);
+        let estimated_product_sum_cols = allocate_columns(&mut col, estimated_product_count);
+        let estimated_product_valid_cols = allocate_columns(&mut col, estimated_product_count);
+        let estimated_product_empty_cols = allocate_columns(&mut col, estimated_product_count);
+        let estimated_product_invalid_cols = allocate_columns(&mut col, estimated_product_count);
+
+        Some(Self {
+            responsible_col,
+            leads_col,
+            conversions_col,
+            estimated_sum_col,
+            estimated_valid_col,
+            estimated_empty_col,
+            estimated_invalid_col,
+            status_cols,
+            priority_cols,
+            priority_conversion_cols,
+            source_cols,
+            source_conversion_cols,
+            medium_cols,
+            medium_conversion_cols,
+            product_cols,
+            product_conversion_cols,
+            estimated_status_sum_cols,
+            estimated_status_valid_cols,
+            estimated_status_empty_cols,
+            estimated_status_invalid_cols,
+            estimated_product_sum_cols,
+            estimated_product_valid_cols,
+            estimated_product_empty_cols,
+            estimated_product_invalid_cols,
+            last_column: col.saturating_sub(1),
+            last_data_row: details.len() as u32 + 1,
+        })
+    }
+
+    fn range(&self, col: u16) -> String {
+        format!(
+            "'{FILTER_SHEET}'!${}$2:${}${}",
+            column_name(col),
+            column_name(col),
+            self.last_data_row + 1
+        )
+    }
+
+    fn sumif(&self, col: u16) -> String {
+        format!(
+            "SUMIF({},ResponsableSeleccionado,{})",
+            self.range(self.responsible_col),
+            self.range(col)
+        )
+    }
+
+    fn sumif_by_row(&self, col: u16, row: u32) -> String {
+        format!(
+            "SUMIF({},$A{},{})",
+            self.range(self.responsible_col),
+            row + 1,
+            self.range(col)
+        )
     }
 }
 
-fn write_chart_data(workbook: &mut Workbook, charts: &ChartData) -> Result<(), ReportError> {
-    let worksheet = workbook.add_worksheet();
-    worksheet.set_name(CHART_DATA_SHEET)?;
-    worksheet.set_hidden(true);
-    worksheet.set_column_width(0, 28.0)?;
-    worksheet.set_column_width(1, 14.0)?;
-
-    let mut row = 0u32;
-    for pie in [&charts.status, &charts.priority] {
-        write_slice_block(worksheet, &mut row, pie.title, &pie.slices)?;
+fn column_name(col: u16) -> String {
+    let mut name = String::new();
+    let mut value = col as u32 + 1;
+    while value > 0 {
+        let remainder = ((value - 1) % 26) as u8;
+        name.insert(0, char::from(b'A' + remainder));
+        value = (value - 1) / 26;
     }
-    if let Some(pie) = &charts.responsible {
-        write_slice_block(worksheet, &mut row, pie.title, &pie.slices)?;
-    }
-    if let Some(slices) = &charts.estimated_by_status {
-        write_slice_block(worksheet, &mut row, "Valor estimado por estatus", slices)?;
-    }
-
-    Ok(())
+    name
 }
 
-fn write_slice_block(
+fn write_formula_cell(
     worksheet: &mut Worksheet,
-    row: &mut u32,
-    title: &str,
-    slices: &[Slice],
+    row: u32,
+    col: u16,
+    formula: &str,
+    cached: &str,
+    format: &Format,
 ) -> Result<(), XlsxError> {
-    worksheet.write_string_with_format(*row, 0, title, &section_format())?;
-    worksheet.write_string_with_format(*row, 1, "Valor", &header_format())?;
-    *row += 1;
+    worksheet.write_formula_with_format(
+        row,
+        col,
+        Formula::new(formula).set_result(cached),
+        format,
+    )?;
+    Ok(())
+}
 
-    for slice in slices {
-        worksheet.write_string(*row, 0, &slice.label)?;
-        worksheet.write_number(*row, 1, slice.value)?;
-        *row += 1;
+fn write_filter_sheet(
+    workbook: &mut Workbook,
+    metrics: &ReportMetrics,
+    filter: &FilterContext,
+) -> Result<(), ReportError> {
+    let worksheet = workbook.add_worksheet();
+    worksheet.set_name(FILTER_SHEET)?;
+    let layout = &filter.layout;
+    let details = metrics.responsible_details.as_deref().unwrap_or_default();
+
+    let mut headers = vec![String::new(); layout.last_column as usize + 1];
+    headers[layout.responsible_col as usize] = "Responsable".to_string();
+    headers[layout.leads_col as usize] = "Leads".to_string();
+    headers[layout.conversions_col as usize] = "Ventas realizadas".to_string();
+    headers[layout.estimated_sum_col as usize] = "Valor de cotización".to_string();
+    headers[layout.estimated_valid_col as usize] = "Con valor de cotización".to_string();
+    headers[layout.estimated_empty_col as usize] = "Sin valor de cotización".to_string();
+    headers[layout.estimated_invalid_col as usize] = "Valor no reconocido".to_string();
+
+    for (index, bucket) in metrics.status.buckets.iter().enumerate() {
+        headers[layout.status_cols[index] as usize] = format!("Estatus · {}", bucket.label);
+    }
+    for (index, bucket) in metrics.priority.buckets.iter().enumerate() {
+        headers[layout.priority_cols[index] as usize] = format!("Prioridad · {}", bucket.label);
+        headers[layout.priority_conversion_cols[index] as usize] =
+            format!("Ventas prioridad · {}", bucket.label);
+    }
+    for (index, bucket) in metrics.source.buckets.iter().enumerate() {
+        headers[layout.source_cols[index] as usize] = format!("Origen · {}", bucket.label);
+        headers[layout.source_conversion_cols[index] as usize] =
+            format!("Ventas origen · {}", bucket.label);
+    }
+    for (index, bucket) in metrics.medium.buckets.iter().enumerate() {
+        headers[layout.medium_cols[index] as usize] = format!("Medio · {}", bucket.label);
+        headers[layout.medium_conversion_cols[index] as usize] =
+            format!("Ventas medio · {}", bucket.label);
+    }
+    if let Some(first) = details.first() {
+        for (index, product) in first.product.iter().enumerate() {
+            headers[layout.product_cols[index] as usize] = format!("Producto · {}", product.label);
+            headers[layout.product_conversion_cols[index] as usize] =
+                format!("Ventas producto · {}", product.label);
+        }
+    }
+    if let Some(groups) = metrics.estimated_value_by_status.as_ref() {
+        for (index, group) in groups.iter().enumerate() {
+            headers[layout.estimated_status_sum_cols[index] as usize] =
+                format!("Valor de cotización · {}", group.label);
+            headers[layout.estimated_status_valid_cols[index] as usize] =
+                format!("Con valor de cotización · {}", group.label);
+            headers[layout.estimated_status_empty_cols[index] as usize] =
+                format!("Sin valor de cotización · {}", group.label);
+            headers[layout.estimated_status_invalid_cols[index] as usize] =
+                format!("Valor no reconocido · {}", group.label);
+        }
+    }
+    if let Some(groups) = metrics.estimated_value_by_product.as_ref() {
+        for (index, group) in groups.iter().enumerate() {
+            headers[layout.estimated_product_sum_cols[index] as usize] =
+                format!("Valor de cotización producto · {}", group.label);
+            headers[layout.estimated_product_valid_cols[index] as usize] =
+                format!("Con valor de cotización producto · {}", group.label);
+            headers[layout.estimated_product_empty_cols[index] as usize] =
+                format!("Sin valor de cotización producto · {}", group.label);
+            headers[layout.estimated_product_invalid_cols[index] as usize] =
+                format!("Valor no reconocido producto · {}", group.label);
+        }
     }
 
-    *row += 1;
+    for (index, header) in headers.iter().enumerate() {
+        worksheet.write_string_with_format(0, index as u16, header, &header_format())?;
+    }
+
+    let mut totals = vec![0.0f64; layout.last_column as usize + 1];
+    let mut rows: Vec<(String, Vec<f64>)> = Vec::with_capacity(details.len());
+    for detail in details {
+        let values = responsible_row_values(detail, metrics, layout);
+        for (index, value) in values.iter().enumerate() {
+            totals[index] += value;
+        }
+        rows.push((detail.label.clone(), values));
+    }
+
+    // Write the aggregate row right after the headers so the sheet is stored
+    // in row order and Excel/calamine always see the same layout.
+    worksheet.write_string_with_format(
+        1,
+        layout.responsible_col,
+        ALL_RESPONSIBLES,
+        &total_format(),
+    )?;
+    for (index, value) in totals.iter().enumerate() {
+        if index != layout.responsible_col as usize {
+            worksheet.write_number_with_format(1, index as u16, *value, &count_format())?;
+        }
+    }
+
+    for (row, (label, values)) in rows.iter().enumerate() {
+        let excel_row = row as u32 + 2;
+        worksheet.write_string(excel_row, layout.responsible_col, label)?;
+        for (index, value) in values.iter().enumerate() {
+            if index != layout.responsible_col as usize {
+                worksheet.write_number(excel_row, index as u16, *value)?;
+            }
+        }
+    }
+
+    worksheet.set_hidden(true);
     Ok(())
+}
+
+fn responsible_row_values(
+    detail: &ResponsibleDetail,
+    metrics: &ReportMetrics,
+    layout: &FilterLayout,
+) -> Vec<f64> {
+    let mut values = vec![0.0f64; layout.last_column as usize + 1];
+    values[layout.leads_col as usize] = detail.total as f64;
+    values[layout.conversions_col as usize] = detail.conversions as f64;
+
+    if let Some(estimated) = &detail.estimated_value {
+        values[layout.estimated_sum_col as usize] = estimated.sum.unwrap_or(0.0);
+        values[layout.estimated_valid_col as usize] = estimated.valid_count as f64;
+        values[layout.estimated_empty_col as usize] = estimated.empty_count as f64;
+        values[layout.estimated_invalid_col as usize] = estimated.invalid_count as f64;
+    }
+
+    for (index, bucket) in detail.status.iter().enumerate() {
+        if let Some(column) = layout.status_cols.get(index) {
+            values[*column as usize] = bucket.total as f64;
+        }
+    }
+    for (index, bucket) in detail.priority.iter().enumerate() {
+        if let Some(column) = layout.priority_cols.get(index) {
+            values[*column as usize] = bucket.total as f64;
+        }
+        if let Some(column) = layout.priority_conversion_cols.get(index) {
+            values[*column as usize] = bucket.conversions as f64;
+        }
+    }
+    for (index, bucket) in detail.source.iter().enumerate() {
+        if let Some(column) = layout.source_cols.get(index) {
+            values[*column as usize] = bucket.total as f64;
+        }
+        if let Some(column) = layout.source_conversion_cols.get(index) {
+            values[*column as usize] = bucket.conversions as f64;
+        }
+    }
+    for (index, bucket) in detail.medium.iter().enumerate() {
+        if let Some(column) = layout.medium_cols.get(index) {
+            values[*column as usize] = bucket.total as f64;
+        }
+        if let Some(column) = layout.medium_conversion_cols.get(index) {
+            values[*column as usize] = bucket.conversions as f64;
+        }
+    }
+    for (index, bucket) in detail.product.iter().enumerate() {
+        if let Some(column) = layout.product_cols.get(index) {
+            values[*column as usize] = bucket.total as f64;
+        }
+        if let Some(column) = layout.product_conversion_cols.get(index) {
+            values[*column as usize] = bucket.conversions as f64;
+        }
+    }
+
+    if let Some(groups) = metrics.estimated_value_by_status.as_ref() {
+        for (index, group) in groups.iter().enumerate() {
+            let Some(entry) = detail
+                .estimated_by_status
+                .iter()
+                .find(|entry| entry.label == group.label)
+            else {
+                continue;
+            };
+            values[layout.estimated_status_sum_cols[index] as usize] = entry.sum.unwrap_or(0.0);
+            values[layout.estimated_status_valid_cols[index] as usize] = entry.valid_count as f64;
+            values[layout.estimated_status_empty_cols[index] as usize] = entry.empty_count as f64;
+            values[layout.estimated_status_invalid_cols[index] as usize] =
+                entry.invalid_count as f64;
+        }
+    }
+
+    if let Some(groups) = metrics.estimated_value_by_product.as_ref() {
+        for (index, group) in groups.iter().enumerate() {
+            let Some(entry) = detail
+                .estimated_by_product
+                .iter()
+                .find(|entry| entry.key == group.key)
+            else {
+                continue;
+            };
+            values[layout.estimated_product_sum_cols[index] as usize] = entry.sum.unwrap_or(0.0);
+            values[layout.estimated_product_valid_cols[index] as usize] = entry.valid_count as f64;
+            values[layout.estimated_product_empty_cols[index] as usize] = entry.empty_count as f64;
+            values[layout.estimated_product_invalid_cols[index] as usize] =
+                entry.invalid_count as f64;
+        }
+    }
+
+    values
 }
 
 fn parse_hex_color(hex: &str) -> Color {
@@ -391,6 +570,24 @@ fn category_format(color_hex: &str) -> Format {
         .set_border(FormatBorder::Thin)
 }
 
+fn guide_concept_format() -> Format {
+    Format::new()
+        .set_bold()
+        .set_font_size(10.0)
+        .set_font_color(Color::RGB(INK_COLOR))
+        .set_background_color(Color::RGB(0xF1F5F9))
+        .set_text_wrap()
+        .set_border(FormatBorder::Thin)
+}
+
+fn guide_text_format() -> Format {
+    Format::new()
+        .set_font_size(10.0)
+        .set_font_color(Color::RGB(INK_COLOR))
+        .set_text_wrap()
+        .set_border(FormatBorder::Thin)
+}
+
 fn warning_format() -> Format {
     Format::new()
         .set_font_size(10.0)
@@ -410,60 +607,51 @@ fn value_data_label() -> ChartDataLabel {
     label
 }
 
-fn group_chart(
+#[allow(clippy::too_many_arguments)]
+fn bar_chart(
+    title: &str,
+    series_name: &str,
+    sheet: &str,
+    first_row: u32,
+    last_row: u32,
+    category_col: u16,
+    value_col: u16,
+    colors: &[Color],
+) -> Chart {
+    let mut chart = Chart::new(ChartType::Bar);
+    chart.title().set_name(title);
+    let series = chart
+        .add_series()
+        .set_name(series_name)
+        .set_categories((sheet, first_row, category_col, last_row, category_col))
+        .set_values((sheet, first_row, value_col, last_row, value_col))
+        .set_data_label(&value_data_label());
+
+    if colors.is_empty() {
+        series.set_format(
+            ChartFormat::new()
+                .set_solid_fill(ChartSolidFill::new().set_color(Color::RGB(SIGNAL_COLOR))),
+        );
+    } else {
+        series.set_point_colors(colors);
+    }
+
+    chart.legend().set_hidden();
+    chart.x_axis().set_major_gridlines(true);
+    chart.set_width(CHART_WIDTH).set_height(CHART_HEIGHT);
+    chart
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pie_chart(
     title: &str,
     sheet: &str,
     first_row: u32,
     last_row: u32,
     category_col: u16,
     value_col: u16,
+    colors: &[Color],
 ) -> Chart {
-    let mut chart = Chart::new(ChartType::Bar);
-    chart.title().set_name(title);
-    chart
-        .add_series()
-        .set_name(title)
-        .set_categories((sheet, first_row, category_col, last_row, category_col))
-        .set_values((sheet, first_row, value_col, last_row, value_col))
-        .set_format(
-            ChartFormat::new()
-                .set_solid_fill(ChartSolidFill::new().set_color(Color::RGB(SIGNAL_COLOR))),
-        )
-        .set_data_label(&value_data_label());
-    chart.legend().set_hidden();
-    chart.x_axis().set_major_gridlines(true);
-    chart.set_width(CHART_WIDTH).set_height(CHART_HEIGHT);
-    chart
-}
-
-fn dimension_chart(
-    title: &str,
-    sheet: &str,
-    first_row: u32,
-    last_row: u32,
-    buckets: &[CategoryCount],
-) -> Chart {
-    let colors: Vec<Color> = buckets
-        .iter()
-        .map(|bucket| parse_hex_color(&bucket.color_hex))
-        .collect();
-
-    let mut chart = Chart::new(ChartType::Bar);
-    chart.title().set_name(title);
-    chart
-        .add_series()
-        .set_name("Registros")
-        .set_categories((sheet, first_row, 0, last_row, 0))
-        .set_values((sheet, first_row, 1, last_row, 1))
-        .set_point_colors(&colors)
-        .set_data_label(&value_data_label());
-    chart.legend().set_hidden();
-    chart.x_axis().set_major_gridlines(true);
-    chart.set_width(CHART_WIDTH).set_height(CHART_HEIGHT);
-    chart
-}
-
-fn pie_chart(title: &str, range: ChartRange, colors: &[Color]) -> Chart {
     let mut labels = ChartDataLabel::new();
     labels.show_percentage();
     labels.set_position(ChartDataLabelPosition::OutsideEnd);
@@ -473,31 +661,11 @@ fn pie_chart(title: &str, range: ChartRange, colors: &[Color]) -> Chart {
     chart
         .add_series()
         .set_name("Registros")
-        .set_categories((CHART_DATA_SHEET, range.first_row, 0, range.last_row, 0))
-        .set_values((CHART_DATA_SHEET, range.first_row, 1, range.last_row, 1))
+        .set_categories((sheet, first_row, category_col, last_row, category_col))
+        .set_values((sheet, first_row, value_col, last_row, value_col))
         .set_point_colors(colors)
         .set_data_label(&labels);
     chart.legend().set_position(ChartLegendPosition::Right);
-    chart.set_width(CHART_WIDTH).set_height(CHART_HEIGHT);
-    chart
-}
-
-fn estimated_value_chart(range: ChartRange, colors: &[Color]) -> Chart {
-    let mut labels = ChartDataLabel::new();
-    labels.show_value();
-    labels.set_num_format("#,##0.00");
-
-    let mut chart = Chart::new(ChartType::Bar);
-    chart.title().set_name("Valor estimado por estatus");
-    chart
-        .add_series()
-        .set_name("Valor estimado")
-        .set_categories((CHART_DATA_SHEET, range.first_row, 0, range.last_row, 0))
-        .set_values((CHART_DATA_SHEET, range.first_row, 1, range.last_row, 1))
-        .set_point_colors(colors)
-        .set_data_label(&labels);
-    chart.legend().set_hidden();
-    chart.x_axis().set_major_gridlines(true);
     chart.set_width(CHART_WIDTH).set_height(CHART_HEIGHT);
     chart
 }
@@ -532,8 +700,7 @@ fn write_kpi_tile(
     first_col: u16,
     last_col: u16,
     label: &str,
-    number: Option<f64>,
-    fallback_text: Option<&str>,
+    value: KpiValue<'_>,
     fill: u32,
     number_format: &str,
 ) -> Result<(), XlsxError> {
@@ -554,8 +721,8 @@ fn write_kpi_tile(
         &kpi_value_format(fill, number_format),
     )?;
 
-    match (number, fallback_text) {
-        (Some(value), _) => {
+    match value {
+        KpiValue::Number(value) => {
             worksheet.write_number_with_format(
                 row + 1,
                 first_col,
@@ -563,7 +730,7 @@ fn write_kpi_tile(
                 &kpi_value_format(fill, number_format),
             )?;
         }
-        (None, Some(text)) => {
+        KpiValue::Text(text) => {
             worksheet.write_string_with_format(
                 row + 1,
                 first_col,
@@ -571,7 +738,16 @@ fn write_kpi_tile(
                 &kpi_value_format(fill, number_format),
             )?;
         }
-        (None, None) => {}
+        KpiValue::Formula { formula, cached } => {
+            write_formula_cell(
+                worksheet,
+                row + 1,
+                first_col,
+                &formula,
+                &cached,
+                &kpi_value_format(fill, number_format),
+            )?;
+        }
     }
 
     Ok(())
@@ -588,11 +764,33 @@ fn write_header_row(
     Ok(())
 }
 
+fn write_wrapped_header_row(
+    worksheet: &mut Worksheet,
+    row: u32,
+    headers: &[&str],
+) -> Result<(), XlsxError> {
+    let format = header_format().set_text_wrap();
+    for (index, header) in headers.iter().enumerate() {
+        worksheet.write_string_with_format(row, index as u16, *header, &format)?;
+    }
+    worksheet.set_row_height(row, 30.0)?;
+    Ok(())
+}
+
+fn selector_format() -> Format {
+    Format::new()
+        .set_bold()
+        .set_font_size(12.0)
+        .set_font_color(Color::RGB(INK_COLOR))
+        .set_background_color(Color::RGB(0xFFFBEB))
+        .set_border(FormatBorder::Thin)
+        .set_align(FormatAlign::VerticalCenter)
+}
+
 fn write_summary(
     workbook: &mut Workbook,
     data: &ReportData<'_>,
-    charts: &ChartData,
-    ranges: &ChartRanges,
+    filter: Option<&FilterContext>,
 ) -> Result<(), ReportError> {
     let worksheet = workbook.add_worksheet();
     worksheet.set_name(SUMMARY_SHEET)?;
@@ -604,7 +802,7 @@ fn write_summary(
     let period = date_range(data.rows, &date_columns);
 
     let mut row = 0u32;
-    worksheet.merge_range(row, 0, row, 7, "Reporte comercial", &title_format())?;
+    worksheet.merge_range(row, 0, row, 7, data.report_title, &title_format())?;
     row += 1;
     worksheet.merge_range(
         row,
@@ -634,51 +832,155 @@ fn write_summary(
     };
     worksheet.merge_range(row, 0, row, 7, &period_text, &note_format())?;
     row += 1;
-
-    // KPI band: four prominent tiles instead of single-value charts.
+    worksheet.merge_range(
+        row,
+        0,
+        row,
+        7,
+        "Consulta la hoja «Guía de lectura» para el significado de cada indicador y valor.",
+        &note_format(),
+    )?;
     row += 1;
+
+    if filter.is_some() {
+        worksheet.write_string_with_format(
+            SELECTOR_ROW,
+            0,
+            "Filtrar por responsable",
+            &section_format(),
+        )?;
+        worksheet.write_string_with_format(
+            SELECTOR_ROW,
+            SELECTOR_COL,
+            ALL_RESPONSIBLES,
+            &selector_format(),
+        )?;
+        let validation = DataValidation::new()
+            .allow_list_formula(Formula::new("=ListaResponsables"))
+            .set_input_title("Filtrar reporte")?
+            .set_input_message("Elige Todos o un responsable")?
+            .set_error_title("Responsable no válido")?
+            .set_error_message("Selecciona una opción de la lista")?
+            .set_error_style(DataValidationErrorStyle::Stop);
+        worksheet.add_data_validation(
+            SELECTOR_ROW,
+            SELECTOR_COL,
+            SELECTOR_ROW,
+            SELECTOR_COL,
+            &validation,
+        )?;
+        worksheet.merge_range(
+            SELECTOR_ROW + 1,
+            0,
+            SELECTOR_ROW + 1,
+            7,
+            "Este filtro recalcula las tablas y gráficas de Resumen y Análisis comercial.",
+            &note_format(),
+        )?;
+        row = SELECTOR_ROW + 3;
+    }
+
+    // KPI band: four prominent tiles. When a responsible filter exists the
+    // values are formulas with cached "Todos" results so the workbook looks
+    // right even before Excel recalculates.
     let estimated = data.metrics.estimated_value.as_ref();
-    let estimated_sum = estimated.and_then(|value| value.sum);
-    let estimated_fallback = if estimated.is_none() {
-        "Sin columna"
-    } else if estimated_sum.is_none() {
-        "Sin datos válidos"
+    let tiles: [KpiTile<'_>; 4] = if let Some(filter) = filter {
+        let layout = &filter.layout;
+        let leads = layout.sumif(layout.leads_col);
+        let conversions = layout.sumif(layout.conversions_col);
+        let rate_formula = format!("=IF({leads}=0,\"Sin datos\",{conversions}/{leads})");
+        let rate_cached = data
+            .metrics
+            .conversion_rate
+            .map(|rate| (rate / 100.0).to_string())
+            .unwrap_or_else(|| "Sin datos".to_string());
+        let estimated_tile = match estimated {
+            None => KpiValue::Text("Sin columna"),
+            Some(value) => {
+                let valid = layout.sumif(layout.estimated_valid_col);
+                let sum = layout.sumif(layout.estimated_sum_col);
+                KpiValue::Formula {
+                    formula: format!("=IF({valid}=0,\"Sin datos válidos\",{sum})"),
+                    cached: value
+                        .sum
+                        .map(|sum| sum.to_string())
+                        .unwrap_or_else(|| "Sin datos válidos".to_string()),
+                }
+            }
+        };
+
+        [
+            (
+                "Total de leads",
+                KpiValue::Formula {
+                    formula: format!("={leads}"),
+                    cached: data.metrics.total_records.to_string(),
+                },
+                0xF1F5F9,
+                "#,##0",
+            ),
+            (
+                "Ventas realizadas",
+                KpiValue::Formula {
+                    formula: format!("={conversions}"),
+                    cached: data.metrics.conversion_records.to_string(),
+                },
+                0xECFDF5,
+                "#,##0",
+            ),
+            (
+                "Tasa de venta",
+                KpiValue::Formula {
+                    formula: rate_formula,
+                    cached: rate_cached,
+                },
+                0xEFF6FF,
+                "0.0%",
+            ),
+            (
+                "Valor de cotización total",
+                estimated_tile,
+                0xFFFBEB,
+                "#,##0.00",
+            ),
+        ]
     } else {
-        ""
+        let estimated_tile = match estimated {
+            None => KpiValue::Text("Sin columna"),
+            Some(value) => match value.sum {
+                Some(sum) => KpiValue::Number(sum),
+                None => KpiValue::Text("Sin datos válidos"),
+            },
+        };
+        let rate_tile = match data.metrics.conversion_rate {
+            Some(rate) => KpiValue::Number(rate / 100.0),
+            None => KpiValue::Text("Sin datos"),
+        };
+
+        [
+            (
+                "Total de leads",
+                KpiValue::Number(data.metrics.total_records as f64),
+                0xF1F5F9,
+                "#,##0",
+            ),
+            (
+                "Ventas realizadas",
+                KpiValue::Number(data.metrics.conversion_records as f64),
+                0xECFDF5,
+                "#,##0",
+            ),
+            ("Tasa de venta", rate_tile, 0xEFF6FF, "0.0%"),
+            (
+                "Valor de cotización total",
+                estimated_tile,
+                0xFFFBEB,
+                "#,##0.00",
+            ),
+        ]
     };
 
-    let tiles: [KpiTile<'_>; 4] = [
-        (
-            "Total de leads",
-            Some(data.metrics.total_records as f64),
-            None,
-            0xF1F5F9,
-            "#,##0",
-        ),
-        (
-            "Conversiones",
-            Some(data.metrics.conversion_records as f64),
-            None,
-            0xECFDF5,
-            "#,##0",
-        ),
-        (
-            "Tasa de conversión",
-            data.metrics.conversion_rate.map(|rate| rate / 100.0),
-            Some("Sin datos"),
-            0xEFF6FF,
-            "0.0%",
-        ),
-        (
-            "Valor estimado total",
-            estimated_sum,
-            Some(estimated_fallback),
-            0xFFFBEB,
-            "#,##0.00",
-        ),
-    ];
-
-    for (index, (label, number, fallback, fill, number_format)) in tiles.iter().enumerate() {
+    for (index, (label, value, fill, number_format)) in tiles.into_iter().enumerate() {
         let first_col = (index as u16) * 2;
         write_kpi_tile(
             worksheet,
@@ -686,9 +988,8 @@ fn write_summary(
             first_col,
             first_col + 1,
             label,
-            *number,
-            *fallback,
-            *fill,
+            value,
+            fill,
             number_format,
         )?;
     }
@@ -696,22 +997,21 @@ fn write_summary(
     worksheet.set_row_height(row + 1, 30.0)?;
     row += 2;
 
-    worksheet.merge_range(
-        row,
-        0,
-        row,
-        7,
-        &format!(
-            "La tasa se calcula sobre {} registro(s) incluido(s). Una conversión es un registro marcado como venta; no equivale a unidades vendidas ni confirma facturación.",
+    let rate_note = if filter.is_some() {
+        "La tasa de venta se calcula sobre los leads del filtro activo (o del total cuando se elige Todos). Una venta realizada es un registro marcado como venta en Configuración; no equivale a unidades vendidas ni confirma facturación.".to_string()
+    } else {
+        format!(
+            "La tasa de venta se calcula sobre {} registro(s) incluido(s). Una venta realizada es un registro marcado como venta en Configuración; no equivale a unidades vendidas ni confirma facturación.",
             data.metrics.total_records
-        ),
-        &note_format(),
-    )?;
+        )
+    };
+    worksheet.merge_range(row, 0, row, 7, &rate_note, &note_format())?;
     row += 2;
 
-    write_estimated_value_section(worksheet, &mut row, data.metrics, charts, ranges)?;
+    write_estimated_value_section(worksheet, &mut row, data.metrics, filter)?;
 
-    // One table and chart per dimension.
+    // One table and chart per dimension. Charts always point at the visible
+    // table so removing the old helper sheet does not leave orphan series.
     let dimensions: [(&str, &DimensionBreakdown); 4] = [
         ("Estatus", &data.metrics.status),
         ("Prioridad", &data.metrics.priority),
@@ -751,65 +1051,113 @@ fn write_summary(
         let total = breakdown.total();
         let denominator = if total == 0 { 1.0 } else { total as f64 };
 
-        for bucket in &breakdown.buckets {
+        for (index, bucket) in breakdown.buckets.iter().enumerate() {
             worksheet.write_string_with_format(
                 row,
                 0,
                 &bucket.label,
                 &category_format(&bucket.color_hex),
             )?;
-            worksheet.write_number_with_format(row, 1, bucket.count as f64, &count_format())?;
-            worksheet.write_number_with_format(
-                row,
-                2,
-                bucket.count as f64 / denominator,
-                &percent_format(),
-            )?;
+
+            let filter_col = filter.and_then(|filter| {
+                let columns = match title {
+                    "Estatus" => &filter.layout.status_cols,
+                    "Prioridad" => &filter.layout.priority_cols,
+                    "Origen" => &filter.layout.source_cols,
+                    _ => &filter.layout.medium_cols,
+                };
+                columns.get(index).copied()
+            });
+
+            if let (Some(filter), Some(column)) = (filter, filter_col) {
+                let layout = &filter.layout;
+                let leads = layout.sumif(layout.leads_col);
+                let count = layout.sumif(column);
+                write_formula_cell(
+                    worksheet,
+                    row,
+                    1,
+                    &format!("={count}"),
+                    &bucket.count.to_string(),
+                    &count_format(),
+                )?;
+                write_formula_cell(
+                    worksheet,
+                    row,
+                    2,
+                    &format!("=IF({leads}=0,0,{count}/{leads})"),
+                    &(bucket.count as f64 / denominator).to_string(),
+                    &percent_format(),
+                )?;
+            } else {
+                worksheet.write_number_with_format(row, 1, bucket.count as f64, &count_format())?;
+                worksheet.write_number_with_format(
+                    row,
+                    2,
+                    bucket.count as f64 / denominator,
+                    &percent_format(),
+                )?;
+            }
             row += 1;
         }
         let last_data_row = row.saturating_sub(1);
 
         worksheet.write_string_with_format(row, 0, "Total", &total_format())?;
-        worksheet.write_number_with_format(row, 1, total as f64, &count_format())?;
-        let total_percent = if total == 0 { 0.0 } else { 1.0 };
-        worksheet.write_number_with_format(row, 2, total_percent, &percent_format())?;
+        if let Some(filter) = filter {
+            let layout = &filter.layout;
+            let leads = layout.sumif(layout.leads_col);
+            write_formula_cell(
+                worksheet,
+                row,
+                1,
+                &format!("={leads}"),
+                &total.to_string(),
+                &count_format(),
+            )?;
+            write_formula_cell(
+                worksheet,
+                row,
+                2,
+                &format!("=IF({leads}=0,0,1)"),
+                if total == 0 { "0" } else { "1" },
+                &percent_format(),
+            )?;
+        } else {
+            worksheet.write_number_with_format(row, 1, total as f64, &count_format())?;
+            let total_percent = if total == 0 { 0.0 } else { 1.0 };
+            worksheet.write_number_with_format(row, 2, total_percent, &percent_format())?;
+        }
         row += 1;
 
         if first_data_row <= last_data_row && total > 0 {
+            let colors: Vec<Color> = breakdown
+                .buckets
+                .iter()
+                .map(|bucket| parse_hex_color(&bucket.color_hex))
+                .collect();
             match title {
-                "Estatus" => {
-                    if let (Some(range), false) = (ranges.status, charts.status.slices.is_empty()) {
-                        let colors: Vec<Color> = charts
-                            .status
-                            .slices
-                            .iter()
-                            .map(|slice| slice.color)
-                            .collect();
-                        let chart = pie_chart("Leads por estatus", range, &colors);
-                        worksheet.insert_chart_with_offset(section_row, 4, &chart, 8, 8)?;
-                    }
-                }
-                "Prioridad" => {
-                    if let (Some(range), false) =
-                        (ranges.priority, charts.priority.slices.is_empty())
-                    {
-                        let colors: Vec<Color> = charts
-                            .priority
-                            .slices
-                            .iter()
-                            .map(|slice| slice.color)
-                            .collect();
-                        let chart = pie_chart("Leads por prioridad", range, &colors);
-                        worksheet.insert_chart_with_offset(section_row, 4, &chart, 8, 8)?;
-                    }
-                }
-                _ => {
-                    let chart = dimension_chart(
-                        &format!("{} por registros", title),
+                "Estatus" | "Prioridad" => {
+                    let chart = pie_chart(
+                        &format!("Leads por {}", title.to_lowercase()),
                         SUMMARY_SHEET,
                         first_data_row,
                         last_data_row,
-                        &breakdown.buckets,
+                        0,
+                        1,
+                        &colors,
+                    );
+                    worksheet.insert_chart_with_offset(section_row, 4, &chart, 8, 8)?;
+                }
+                _ => {
+                    let chart = bar_chart(
+                        &format!("{} por registros", title),
+                        "Registros",
+                        SUMMARY_SHEET,
+                        first_data_row,
+                        last_data_row,
+                        0,
+                        1,
+                        &colors,
                     );
                     worksheet.insert_chart_with_offset(section_row, 4, &chart, 8, 8)?;
                 }
@@ -884,10 +1232,9 @@ fn write_estimated_value_section(
     worksheet: &mut Worksheet,
     row: &mut u32,
     metrics: &ReportMetrics,
-    charts: &ChartData,
-    ranges: &ChartRanges,
+    filter: Option<&FilterContext>,
 ) -> Result<(), ReportError> {
-    worksheet.merge_range(*row, 0, *row, 4, "Valor estimado", &section_format())?;
+    worksheet.merge_range(*row, 0, *row, 4, "Valor de cotización", &section_format())?;
     *row += 1;
 
     let Some(estimated) = &metrics.estimated_value else {
@@ -896,61 +1243,124 @@ fn write_estimated_value_section(
             0,
             *row,
             4,
-            "No se detectó una columna de valor estimado; se omitió este análisis.",
+            "No se detectó una columna de valor de cotización; se omitió este análisis.",
             &note_format(),
         )?;
         *row += 2;
         return Ok(());
     };
 
-    write_header_row(worksheet, *row, &["Métrica", "Valor", "Registros"])?;
+    write_header_row(worksheet, *row, &["Métrica", "Resultado", "Leads"])?;
     *row += 1;
 
     let metric_rows: [(&str, Option<f64>, usize); 4] = [
         (
-            "Suma de valores válidos",
+            "Suma de valores de los leads",
             estimated.sum,
             estimated.valid_count,
         ),
         (
-            "Promedio de valores válidos",
+            "Promedio de valor por lead",
             estimated.average,
             estimated.valid_count,
         ),
-        ("Valores vacíos", None, estimated.empty_count),
-        ("Valores inválidos", None, estimated.invalid_count),
+        ("Leads sin valor de cotización", None, estimated.empty_count),
+        (
+            "Valores no reconocidos (excluidos)",
+            None,
+            estimated.invalid_count,
+        ),
     ];
-    for (label, value, count) in metric_rows {
-        worksheet.write_string(*row, 0, label)?;
-        match value {
-            Some(value) => {
-                worksheet.write_number_with_format(*row, 1, value, &decimal_format())?;
+    for (index, (label, value, count)) in metric_rows.iter().enumerate() {
+        worksheet.write_string(*row, 0, *label)?;
+        if let Some(filter) = filter {
+            let layout = &filter.layout;
+            let valid = layout.sumif(layout.estimated_valid_col);
+            let sum = layout.sumif(layout.estimated_sum_col);
+            let (formula, cached) = match index {
+                0 => (
+                    format!("=IF({valid}=0,\"Sin datos\",{sum})"),
+                    (*value)
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "Sin datos".to_string()),
+                ),
+                1 => (
+                    format!("=IF({valid}=0,\"Sin datos\",{sum}/{valid})"),
+                    (*value)
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "Sin datos".to_string()),
+                ),
+                2 => (
+                    format!("={}", layout.sumif(layout.estimated_empty_col)),
+                    count.to_string(),
+                ),
+                _ => (
+                    format!("={}", layout.sumif(layout.estimated_invalid_col)),
+                    count.to_string(),
+                ),
+            };
+            write_formula_cell(worksheet, *row, 1, &formula, &cached, &decimal_format())?;
+            let count_formula = if index < 2 {
+                layout.sumif(layout.estimated_valid_col)
+            } else if index == 2 {
+                layout.sumif(layout.estimated_empty_col)
+            } else {
+                layout.sumif(layout.estimated_invalid_col)
+            };
+            write_formula_cell(
+                worksheet,
+                *row,
+                2,
+                &format!("={count_formula}"),
+                &count.to_string(),
+                &count_format(),
+            )?;
+        } else {
+            match value {
+                Some(value) => {
+                    worksheet.write_number_with_format(*row, 1, *value, &decimal_format())?;
+                }
+                None => {
+                    worksheet.write_string_with_format(*row, 1, "—", &note_format())?;
+                }
             }
-            None => {
-                worksheet.write_string_with_format(*row, 1, "—", &note_format())?;
-            }
+            worksheet.write_number_with_format(*row, 2, *count as f64, &count_format())?;
         }
-        worksheet.write_number_with_format(*row, 2, count as f64, &count_format())?;
         *row += 1;
     }
 
+    *row += 1;
+    write_estimated_value_help(worksheet, row, &estimated.invalid_samples, 4)?;
     worksheet.merge_range(
         *row,
         0,
         *row,
         4,
-        "Un valor vacío no se cuenta como cero. La suma usa solo valores numéricos válidos del CSV.",
+        "El valor de cotización proviene de la columna de valor de cotización del CSV y no representa facturación real.",
         &note_format(),
     )?;
     *row += 2;
 
+    write_estimated_value_by_status_section(worksheet, row, metrics, filter)?;
+    write_estimated_value_by_product_section(worksheet, row, metrics, filter)?;
+
+    *row += 1;
+    Ok(())
+}
+
+fn write_estimated_value_by_status_section(
+    worksheet: &mut Worksheet,
+    row: &mut u32,
+    metrics: &ReportMetrics,
+    filter: Option<&FilterContext>,
+) -> Result<(), ReportError> {
     let Some(by_status) = metrics.estimated_value_by_status.as_deref() else {
         worksheet.merge_range(
             *row,
             0,
             *row,
             4,
-            "No se detectó la columna de estatus; se omitió el desglose del valor estimado.",
+            "No se detectó la columna de estatus; se omitió el desglose del valor de cotización por estatus.",
             &note_format(),
         )?;
         *row += 2;
@@ -963,7 +1373,7 @@ fn write_estimated_value_section(
             0,
             *row,
             4,
-            "No hay registros con estatus para desglosar el valor estimado.",
+            "No hay registros con estatus para desglosar el valor de cotización.",
             &note_format(),
         )?;
         *row += 2;
@@ -976,61 +1386,142 @@ fn write_estimated_value_section(
         0,
         *row,
         4,
-        "Valor estimado por estatus",
+        "Valor de cotización por estatus",
         &section_format(),
     )?;
     *row += 1;
-    write_header_row(
+    write_wrapped_header_row(
         worksheet,
         *row,
-        &["Estatus", "Suma", "Válidos", "Vacíos", "Inválidos"],
+        &[
+            "Estatus",
+            "Suma",
+            "Con valor de cotización",
+            "Sin valor de cotización",
+            "Valor no reconocido",
+        ],
     )?;
     *row += 1;
+    let first_data_row = *row;
 
-    for group in by_status {
+    for (index, group) in by_status.iter().enumerate() {
         worksheet.write_string_with_format(
             *row,
             0,
             &group.label,
             &category_format(&group.color_hex),
         )?;
-        worksheet.write_number_with_format(*row, 1, group.sum.unwrap_or(0.0), &decimal_format())?;
-        worksheet.write_number_with_format(*row, 2, group.valid_count as f64, &count_format())?;
-        worksheet.write_number_with_format(*row, 3, group.empty_count as f64, &count_format())?;
-        worksheet.write_number_with_format(*row, 4, group.invalid_count as f64, &count_format())?;
+        if let Some(filter) = filter {
+            let layout = &filter.layout;
+            if let (Some(sum_col), Some(valid_col), Some(empty_col), Some(invalid_col)) = (
+                layout.estimated_status_sum_cols.get(index),
+                layout.estimated_status_valid_cols.get(index),
+                layout.estimated_status_empty_cols.get(index),
+                layout.estimated_status_invalid_cols.get(index),
+            ) {
+                let valid = layout.sumif(*valid_col);
+                write_formula_cell(
+                    worksheet,
+                    *row,
+                    1,
+                    &format!("=IF({valid}=0,0,{})", layout.sumif(*sum_col)),
+                    &group.sum.unwrap_or(0.0).to_string(),
+                    &decimal_format(),
+                )?;
+                write_formula_cell(
+                    worksheet,
+                    *row,
+                    2,
+                    &format!("={}", layout.sumif(*valid_col)),
+                    &group.valid_count.to_string(),
+                    &count_format(),
+                )?;
+                write_formula_cell(
+                    worksheet,
+                    *row,
+                    3,
+                    &format!("={}", layout.sumif(*empty_col)),
+                    &group.empty_count.to_string(),
+                    &count_format(),
+                )?;
+                write_formula_cell(
+                    worksheet,
+                    *row,
+                    4,
+                    &format!("={}", layout.sumif(*invalid_col)),
+                    &group.invalid_count.to_string(),
+                    &count_format(),
+                )?;
+            }
+        } else {
+            worksheet.write_number_with_format(
+                *row,
+                1,
+                group.sum.unwrap_or(0.0),
+                &decimal_format(),
+            )?;
+            worksheet.write_number_with_format(
+                *row,
+                2,
+                group.valid_count as f64,
+                &count_format(),
+            )?;
+            worksheet.write_number_with_format(
+                *row,
+                3,
+                group.empty_count as f64,
+                &count_format(),
+            )?;
+            worksheet.write_number_with_format(
+                *row,
+                4,
+                group.invalid_count as f64,
+                &count_format(),
+            )?;
+        }
         *row += 1;
     }
+    let last_data_row = *row - 1;
 
     let total_sum: f64 = by_status.iter().filter_map(|group| group.sum).sum();
+    let total_valid: usize = by_status.iter().map(|group| group.valid_count).sum();
+    let total_empty: usize = by_status.iter().map(|group| group.empty_count).sum();
+    let total_invalid: usize = by_status.iter().map(|group| group.invalid_count).sum();
     worksheet.write_string_with_format(*row, 0, "Total", &total_format())?;
-    worksheet.write_number_with_format(*row, 1, total_sum, &decimal_format())?;
-    worksheet.write_number_with_format(
-        *row,
-        2,
-        by_status
-            .iter()
-            .map(|group| group.valid_count)
-            .sum::<usize>() as f64,
-        &count_format(),
-    )?;
-    worksheet.write_number_with_format(
-        *row,
-        3,
-        by_status
-            .iter()
-            .map(|group| group.empty_count)
-            .sum::<usize>() as f64,
-        &count_format(),
-    )?;
-    worksheet.write_number_with_format(
-        *row,
-        4,
-        by_status
-            .iter()
-            .map(|group| group.invalid_count)
-            .sum::<usize>() as f64,
-        &count_format(),
-    )?;
+    if filter.is_some() {
+        for (column, cached) in [
+            (1u16, total_sum.to_string()),
+            (2, total_valid.to_string()),
+            (3, total_empty.to_string()),
+            (4, total_invalid.to_string()),
+        ] {
+            let range = format!(
+                "{}{}:{}{}",
+                column_name(column),
+                first_data_row + 1,
+                column_name(column),
+                last_data_row + 1
+            );
+            let format = if column == 1 {
+                decimal_format()
+            } else {
+                count_format()
+            };
+            write_formula_cell(
+                worksheet,
+                *row,
+                column,
+                &format!("=SUM({range})"),
+                &cached,
+                &format,
+            )?;
+        }
+    } else {
+        worksheet.write_number_with_format(*row, 1, total_sum, &decimal_format())?;
+        worksheet.write_number_with_format(*row, 2, total_valid as f64, &count_format())?;
+        worksheet.write_number_with_format(*row, 3, total_empty as f64, &count_format())?;
+        worksheet.write_number_with_format(*row, 4, total_invalid as f64, &count_format())?;
+    }
     *row += 1;
 
     worksheet.merge_range(
@@ -1038,48 +1529,314 @@ fn write_estimated_value_section(
         0,
         *row,
         4,
-        "Si no hubo valores válidos se muestra 0.00; un valor vacío no se cuenta como cero del CRM.",
+        "Si no hubo valores reconocidos se muestra 0.00; un lead sin valor de cotización no se cuenta como cero del CRM.",
         &note_format(),
     )?;
     *row += 1;
 
-    match (
-        ranges.estimated_by_status,
-        charts.estimated_by_status.as_ref(),
-    ) {
-        (Some(range), Some(slices)) if !slices.is_empty() => {
-            let colors: Vec<Color> = slices.iter().map(|slice| slice.color).collect();
-            let chart = estimated_value_chart(range, &colors);
-            worksheet.insert_chart_with_offset(section_row, 6, &chart, 8, 8)?;
-        }
-        _ => {
-            worksheet.merge_range(
-                *row,
-                0,
-                *row,
-                4,
-                "No hay valores válidos por estatus; no se dibujó la gráfica.",
-                &note_format(),
-            )?;
-            *row += 1;
-        }
+    if by_status.iter().any(|group| group.sum.is_some()) {
+        let colors: Vec<Color> = by_status
+            .iter()
+            .map(|group| parse_hex_color(&group.color_hex))
+            .collect();
+        let chart = bar_chart(
+            "Valor de cotización por estatus",
+            "Valor de cotización",
+            SUMMARY_SHEET,
+            first_data_row,
+            last_data_row,
+            0,
+            1,
+            &colors,
+        );
+        worksheet.insert_chart_with_offset(section_row, 6, &chart, 8, 8)?;
+    } else {
+        worksheet.merge_range(
+            *row,
+            0,
+            *row,
+            4,
+            "No hay valores de cotización por estatus; no se dibujó la gráfica.",
+            &note_format(),
+        )?;
+        *row += 1;
     }
 
     *row += 1;
     Ok(())
 }
 
+fn write_estimated_value_by_product_section(
+    worksheet: &mut Worksheet,
+    row: &mut u32,
+    metrics: &ReportMetrics,
+    filter: Option<&FilterContext>,
+) -> Result<(), ReportError> {
+    let Some(by_product) = metrics.estimated_value_by_product.as_deref() else {
+        worksheet.merge_range(
+            *row,
+            0,
+            *row,
+            4,
+            "No se detectó una columna de producto; se omitió el valor de cotización por producto.",
+            &note_format(),
+        )?;
+        *row += 2;
+        return Ok(());
+    };
+
+    if by_product.is_empty() {
+        worksheet.merge_range(
+            *row,
+            0,
+            *row,
+            4,
+            "No hay registros con producto para desglosar el valor de cotización.",
+            &note_format(),
+        )?;
+        *row += 2;
+        return Ok(());
+    }
+
+    let section_row = *row;
+    worksheet.merge_range(
+        *row,
+        0,
+        *row,
+        4,
+        "Valor de cotización por producto",
+        &section_format(),
+    )?;
+    *row += 1;
+    write_wrapped_header_row(
+        worksheet,
+        *row,
+        &[
+            "Producto",
+            "Suma",
+            "Con valor de cotización",
+            "Sin valor de cotización",
+            "Valor no reconocido",
+        ],
+    )?;
+    *row += 1;
+    let first_data_row = *row;
+
+    for (index, group) in by_product.iter().enumerate() {
+        worksheet.write_string_with_format(
+            *row,
+            0,
+            &group.label,
+            &category_format(&group.color_hex),
+        )?;
+        if let Some(filter) = filter {
+            let layout = &filter.layout;
+            if let (Some(sum_col), Some(valid_col), Some(empty_col), Some(invalid_col)) = (
+                layout.estimated_product_sum_cols.get(index),
+                layout.estimated_product_valid_cols.get(index),
+                layout.estimated_product_empty_cols.get(index),
+                layout.estimated_product_invalid_cols.get(index),
+            ) {
+                let valid = layout.sumif(*valid_col);
+                write_formula_cell(
+                    worksheet,
+                    *row,
+                    1,
+                    &format!("=IF({valid}=0,0,{})", layout.sumif(*sum_col)),
+                    &group.sum.unwrap_or(0.0).to_string(),
+                    &decimal_format(),
+                )?;
+                write_formula_cell(
+                    worksheet,
+                    *row,
+                    2,
+                    &format!("={}", layout.sumif(*valid_col)),
+                    &group.valid_count.to_string(),
+                    &count_format(),
+                )?;
+                write_formula_cell(
+                    worksheet,
+                    *row,
+                    3,
+                    &format!("={}", layout.sumif(*empty_col)),
+                    &group.empty_count.to_string(),
+                    &count_format(),
+                )?;
+                write_formula_cell(
+                    worksheet,
+                    *row,
+                    4,
+                    &format!("={}", layout.sumif(*invalid_col)),
+                    &group.invalid_count.to_string(),
+                    &count_format(),
+                )?;
+            }
+        } else {
+            worksheet.write_number_with_format(
+                *row,
+                1,
+                group.sum.unwrap_or(0.0),
+                &decimal_format(),
+            )?;
+            worksheet.write_number_with_format(
+                *row,
+                2,
+                group.valid_count as f64,
+                &count_format(),
+            )?;
+            worksheet.write_number_with_format(
+                *row,
+                3,
+                group.empty_count as f64,
+                &count_format(),
+            )?;
+            worksheet.write_number_with_format(
+                *row,
+                4,
+                group.invalid_count as f64,
+                &count_format(),
+            )?;
+        }
+        *row += 1;
+    }
+    let last_data_row = *row - 1;
+
+    let total_sum: f64 = by_product.iter().filter_map(|group| group.sum).sum();
+    let total_valid: usize = by_product.iter().map(|group| group.valid_count).sum();
+    let total_empty: usize = by_product.iter().map(|group| group.empty_count).sum();
+    let total_invalid: usize = by_product.iter().map(|group| group.invalid_count).sum();
+    worksheet.write_string_with_format(*row, 0, "Total", &total_format())?;
+    if filter.is_some() {
+        for (column, cached) in [
+            (1u16, total_sum.to_string()),
+            (2, total_valid.to_string()),
+            (3, total_empty.to_string()),
+            (4, total_invalid.to_string()),
+        ] {
+            let range = format!(
+                "{}{}:{}{}",
+                column_name(column),
+                first_data_row + 1,
+                column_name(column),
+                last_data_row + 1
+            );
+            let format = if column == 1 {
+                decimal_format()
+            } else {
+                count_format()
+            };
+            write_formula_cell(
+                worksheet,
+                *row,
+                column,
+                &format!("=SUM({range})"),
+                &cached,
+                &format,
+            )?;
+        }
+    } else {
+        worksheet.write_number_with_format(*row, 1, total_sum, &decimal_format())?;
+        worksheet.write_number_with_format(*row, 2, total_valid as f64, &count_format())?;
+        worksheet.write_number_with_format(*row, 3, total_empty as f64, &count_format())?;
+        worksheet.write_number_with_format(*row, 4, total_invalid as f64, &count_format())?;
+    }
+    *row += 1;
+
+    worksheet.merge_range(
+        *row,
+        0,
+        *row,
+        4,
+        "Los leads sin producto se agrupan en «Sin producto». La suma de los productos coincide con el total del reporte.",
+        &note_format(),
+    )?;
+    *row += 1;
+
+    if by_product.iter().any(|group| group.sum.is_some()) {
+        let colors: Vec<Color> = by_product
+            .iter()
+            .map(|group| parse_hex_color(&group.color_hex))
+            .collect();
+        let chart = bar_chart(
+            "Valor de cotización por producto",
+            "Valor de cotización",
+            SUMMARY_SHEET,
+            first_data_row,
+            last_data_row,
+            0,
+            1,
+            &colors,
+        );
+        worksheet.insert_chart_with_offset(section_row, 6, &chart, 8, 8)?;
+    } else {
+        worksheet.merge_range(
+            *row,
+            0,
+            *row,
+            4,
+            "No hay valores de cotización por producto; no se dibujó la gráfica.",
+            &note_format(),
+        )?;
+        *row += 1;
+    }
+
+    *row += 1;
+    Ok(())
+}
+
+/// Explains valid, empty and invalid values next to every estimated-value
+/// table. The same wording appears in the reading guide so users can audit a
+/// figure without leaving the sheet.
+fn write_estimated_value_help(
+    worksheet: &mut Worksheet,
+    row: &mut u32,
+    invalid_samples: &[String],
+    last_col: u16,
+) -> Result<(), ReportError> {
+    worksheet.merge_range(
+        *row,
+        0,
+        *row,
+        last_col,
+        "Cómo interpretar los valores",
+        &section_format(),
+    )?;
+    *row += 1;
+
+    for note in [VALID_VALUE_NOTE, EMPTY_VALUE_NOTE, INVALID_VALUE_NOTE] {
+        worksheet.merge_range(*row, 0, *row, last_col, note, &note_format())?;
+        *row += 1;
+    }
+
+    if !invalid_samples.is_empty() {
+        worksheet.merge_range(
+            *row,
+            0,
+            *row,
+            last_col,
+            &format!(
+                "Ejemplos de valores no reconocidos detectados en el archivo: {}.",
+                quoted_samples(invalid_samples)
+            ),
+            &warning_format(),
+        )?;
+        *row += 1;
+    }
+
+    Ok(())
+}
 fn write_commercial_analysis(
     workbook: &mut Workbook,
     data: &ReportData<'_>,
-    charts: &ChartData,
-    ranges: &ChartRanges,
+    filter: Option<&FilterContext>,
 ) -> Result<(), ReportError> {
     let worksheet = workbook.add_worksheet();
     worksheet.set_name(COMMERCIAL_SHEET)?;
     worksheet.set_tab_color(Color::RGB(0x0E7490));
     worksheet.set_column_width(0, 30.0)?;
-    worksheet.set_column_range_width(1, 5, 14.0)?;
+    worksheet.set_column_width(1, 14.0)?;
+    worksheet.set_column_width(2, 20.0)?;
+    worksheet.set_column_range_width(3, 5, 14.0)?;
     worksheet.set_column_range_width(6, 12, 12.0)?;
 
     let mut row = 0u32;
@@ -1090,39 +1847,83 @@ fn write_commercial_analysis(
         0,
         row,
         5,
-        "Los cruces cuentan registros, no unidades vendidas. Las conversiones solo incluyen estatus marcados como venta en Configuración.",
+        "Los cruces cuentan registros, no unidades vendidas. Las ventas realizadas solo incluyen estatus marcados como venta en Configuración.",
         &note_format(),
     )?;
-    row += 2;
+    row += 1;
+    worksheet.merge_range(
+        row,
+        0,
+        row,
+        5,
+        "Consulta la hoja «Guía de lectura» para el significado de cada indicador y valor.",
+        &note_format(),
+    )?;
+    row += 1;
 
-    write_responsible_leads(worksheet, &mut row, data.metrics, charts, ranges)?;
+    if filter.is_some() {
+        write_formula_cell(
+            worksheet,
+            row,
+            0,
+            "=\"Filtro activo: \"&ResponsableSeleccionado",
+            "Filtro activo: Todos",
+            &section_format(),
+        )?;
+        row += 1;
+        worksheet.merge_range(
+            row,
+            0,
+            row,
+            5,
+            "El filtro se cambia desde la hoja Resumen y afecta a todas las secciones de esta hoja.",
+            &note_format(),
+        )?;
+        row += 2;
+    } else {
+        row += 1;
+    }
+
+    write_responsible_leads(worksheet, &mut row, data.metrics, filter)?;
     write_group_section(
         worksheet,
         &mut row,
-        "Compras por producto",
+        "Ventas por producto",
         data.metrics.conversions_by_product.as_deref(),
         true,
+        filter,
+        filter.map(|filter| filter.layout.product_cols.as_slice()),
+        filter.map(|filter| filter.layout.product_conversion_cols.as_slice()),
     )?;
     write_group_section(
         worksheet,
         &mut row,
-        "Compras por origen",
+        "Ventas por origen",
         data.metrics.conversions_by_source.as_deref(),
         false,
+        filter,
+        filter.map(|filter| filter.layout.source_cols.as_slice()),
+        filter.map(|filter| filter.layout.source_conversion_cols.as_slice()),
     )?;
     write_group_section(
         worksheet,
         &mut row,
-        "Compras por medio",
+        "Ventas por medio",
         data.metrics.conversions_by_medium.as_deref(),
         false,
+        filter,
+        filter.map(|filter| filter.layout.medium_cols.as_slice()),
+        filter.map(|filter| filter.layout.medium_conversion_cols.as_slice()),
     )?;
     write_group_section(
         worksheet,
         &mut row,
-        "Compras por prioridad",
+        "Ventas por prioridad",
         data.metrics.conversions_by_priority.as_deref(),
         false,
+        filter,
+        filter.map(|filter| filter.layout.priority_cols.as_slice()),
+        filter.map(|filter| filter.layout.priority_conversion_cols.as_slice()),
     )?;
 
     write_matrix(
@@ -1131,6 +1932,8 @@ fn write_commercial_analysis(
         "Estatus por responsable",
         &data.metrics.status,
         data.metrics.status_by_responsible.as_deref(),
+        filter,
+        filter.map(|filter| filter.layout.status_cols.as_slice()),
     )?;
     write_matrix(
         worksheet,
@@ -1138,9 +1941,11 @@ fn write_commercial_analysis(
         "Prioridad por responsable",
         &data.metrics.priority,
         data.metrics.priority_by_responsible.as_deref(),
+        filter,
+        filter.map(|filter| filter.layout.priority_cols.as_slice()),
     )?;
 
-    write_estimated_value(worksheet, &mut row, data.metrics)?;
+    write_estimated_value(worksheet, &mut row, data.metrics, filter)?;
 
     worksheet.set_zoom(85);
     Ok(())
@@ -1150,12 +1955,162 @@ fn write_responsible_leads(
     worksheet: &mut Worksheet,
     row: &mut u32,
     metrics: &ReportMetrics,
-    charts: &ChartData,
-    ranges: &ChartRanges,
+    filter: Option<&FilterContext>,
 ) -> Result<(), ReportError> {
     let section_row = *row;
     worksheet.merge_range(*row, 0, *row, 4, "Leads por responsable", &section_format())?;
     *row += 1;
+
+    if let Some(filter) = filter {
+        let layout = &filter.layout;
+        let Some(details) = metrics.responsible_details.as_deref() else {
+            worksheet.merge_range(
+                *row,
+                0,
+                *row,
+                4,
+                "No se detectó la columna de responsable; se omitió este cruce.",
+                &note_format(),
+            )?;
+            *row += 2;
+            return Ok(());
+        };
+
+        if details.is_empty() {
+            worksheet.merge_range(
+                *row,
+                0,
+                *row,
+                4,
+                "No hay registros para este cruce con los filtros actuales.",
+                &note_format(),
+            )?;
+            *row += 2;
+            return Ok(());
+        }
+
+        let total_leads = metrics.total_records;
+        let total_conversions = metrics.conversion_records;
+        let leads_total = layout.sumif(layout.leads_col);
+        let conversions_total = layout.sumif(layout.conversions_col);
+
+        write_header_row(
+            worksheet,
+            *row,
+            &["Responsable", "Leads", "Ventas realizadas", "% del total"],
+        )?;
+        *row += 1;
+        let first_data_row = *row;
+
+        for detail in details {
+            let excel_row = *row + 1;
+            worksheet.write_string(*row, 0, &detail.label)?;
+            write_formula_cell(
+                worksheet,
+                *row,
+                1,
+                &format!(
+                    "=IF(OR(ResponsableSeleccionado=\"{ALL_RESPONSIBLES}\",ResponsableSeleccionado=$A{excel_row}),{},\"\")",
+                    layout.sumif_by_row(layout.leads_col, *row)
+                ),
+                &detail.total.to_string(),
+                &count_format(),
+            )?;
+            write_formula_cell(
+                worksheet,
+                *row,
+                2,
+                &format!(
+                    "=IF(OR(ResponsableSeleccionado=\"{ALL_RESPONSIBLES}\",ResponsableSeleccionado=$A{excel_row}),{},\"\")",
+                    layout.sumif_by_row(layout.conversions_col, *row)
+                ),
+                &detail.conversions.to_string(),
+                &count_format(),
+            )?;
+            write_formula_cell(
+                worksheet,
+                *row,
+                3,
+                &format!(
+                    "=IF(OR(B{excel_row}=\"\",{leads_total}=0),\"\",B{excel_row}/{leads_total})"
+                ),
+                &share_of_total(detail.total, total_leads).to_string(),
+                &percent_format(),
+            )?;
+            *row += 1;
+        }
+        let last_data_row = *row - 1;
+
+        worksheet.write_string_with_format(*row, 0, "Total", &total_format())?;
+        write_formula_cell(
+            worksheet,
+            *row,
+            1,
+            &format!("={leads_total}"),
+            &total_leads.to_string(),
+            &count_format(),
+        )?;
+        write_formula_cell(
+            worksheet,
+            *row,
+            2,
+            &format!("={conversions_total}"),
+            &total_conversions.to_string(),
+            &count_format(),
+        )?;
+        write_formula_cell(
+            worksheet,
+            *row,
+            3,
+            &format!("=IF(B{}=0,0,1)", *row + 1),
+            if total_leads == 0 { "0" } else { "1" },
+            &percent_format(),
+        )?;
+        *row += 1;
+
+        worksheet.merge_range(
+            *row,
+            0,
+            *row,
+            4,
+            "El porcentaje representa la participación de cada responsable sobre el total de leads de esta sección.",
+            &note_format(),
+        )?;
+        *row += 1;
+
+        let muted = Format::new()
+            .set_font_size(10.0)
+            .set_font_color(Color::RGB(0x94A3B8));
+        let rule = format!(
+            "=AND(ResponsableSeleccionado<>\"{ALL_RESPONSIBLES}\",$A{}<>ResponsableSeleccionado)",
+            first_data_row + 1
+        );
+        let conditional = ConditionalFormatFormula::new()
+            .set_rule(rule.as_str())
+            .set_format(&muted);
+        worksheet.add_conditional_format(first_data_row, 0, last_data_row, 3, &conditional)?;
+
+        if total_leads > 0 {
+            let colors: Vec<Color> = details
+                .iter()
+                .enumerate()
+                .map(|(index, _)| Color::RGB(AGENT_PALETTE[index % AGENT_PALETTE.len()]))
+                .collect();
+            let chart = pie_chart(
+                "Leads por responsable",
+                COMMERCIAL_SHEET,
+                first_data_row,
+                last_data_row,
+                0,
+                1,
+                &colors,
+            );
+            worksheet.insert_chart_with_offset(section_row, 5, &chart, 8, 8)?;
+        }
+
+        *row += 1;
+        return Ok(());
+    }
 
     let Some(groups) = metrics.records_by_responsible.as_deref() else {
         worksheet.merge_range(
@@ -1189,9 +2144,10 @@ fn write_responsible_leads(
     write_header_row(
         worksheet,
         *row,
-        &["Responsable", "Leads", "Conversiones", "% del total"],
+        &["Responsable", "Leads", "Ventas realizadas", "% del total"],
     )?;
     *row += 1;
+    let first_data_row = *row;
 
     for group in groups {
         worksheet.write_string(*row, 0, &group.label)?;
@@ -1205,6 +2161,7 @@ fn write_responsible_leads(
         )?;
         *row += 1;
     }
+    let last_data_row = *row - 1;
 
     worksheet.write_string_with_format(*row, 0, "Total", &total_format())?;
     worksheet.write_number_with_format(*row, 1, total_leads as f64, &count_format())?;
@@ -1227,12 +2184,21 @@ fn write_responsible_leads(
     )?;
     *row += 1;
 
-    if total_leads > 0
-        && let (Some(range), Some(pie)) = (ranges.responsible, charts.responsible.as_ref())
-        && !pie.slices.is_empty()
-    {
-        let colors: Vec<Color> = pie.slices.iter().map(|slice| slice.color).collect();
-        let chart = pie_chart("Leads por responsable", range, &colors);
+    if total_leads > 0 {
+        let colors: Vec<Color> = groups
+            .iter()
+            .enumerate()
+            .map(|(index, _)| Color::RGB(AGENT_PALETTE[index % AGENT_PALETTE.len()]))
+            .collect();
+        let chart = pie_chart(
+            "Leads por responsable",
+            COMMERCIAL_SHEET,
+            first_data_row,
+            last_data_row,
+            0,
+            1,
+            &colors,
+        );
         worksheet.insert_chart_with_offset(section_row, 5, &chart, 8, 8)?;
     }
 
@@ -1240,12 +2206,16 @@ fn write_responsible_leads(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_group_section(
     worksheet: &mut Worksheet,
     row: &mut u32,
     title: &str,
     groups: Option<&[GroupCount]>,
     with_chart: bool,
+    filter: Option<&FilterContext>,
+    count_cols: Option<&[u16]>,
+    conversion_cols: Option<&[u16]>,
 ) -> Result<(), ReportError> {
     let section_row = *row;
     worksheet.merge_range(*row, 0, *row, 4, title, &section_format())?;
@@ -1283,34 +2253,104 @@ fn write_group_section(
     write_header_row(
         worksheet,
         *row,
-        &["Grupo", "Registros", "Conversiones", "% del total"],
+        &["Grupo", "Registros", "Ventas realizadas", "% del total"],
     )?;
     *row += 1;
     let first_data_row = *row;
 
-    for group in groups {
+    for (index, group) in groups.iter().enumerate() {
         worksheet.write_string(*row, 0, &group.label)?;
-        worksheet.write_number_with_format(*row, 1, group.total as f64, &count_format())?;
-        worksheet.write_number_with_format(*row, 2, group.conversions as f64, &count_format())?;
-        worksheet.write_number_with_format(
-            *row,
-            3,
-            share_of_total(group.conversions, total_conversions),
-            &percent_format(),
-        )?;
+        let count_col = count_cols.and_then(|columns| columns.get(index).copied());
+        let conversion_col = conversion_cols.and_then(|columns| columns.get(index).copied());
+
+        if let (Some(filter), Some(count_col), Some(conversion_col)) =
+            (filter, count_col, conversion_col)
+        {
+            let layout = &filter.layout;
+            let conversions_total = layout.sumif(layout.conversions_col);
+            write_formula_cell(
+                worksheet,
+                *row,
+                1,
+                &format!("={}", layout.sumif(count_col)),
+                &group.total.to_string(),
+                &count_format(),
+            )?;
+            write_formula_cell(
+                worksheet,
+                *row,
+                2,
+                &format!("={}", layout.sumif(conversion_col)),
+                &group.conversions.to_string(),
+                &count_format(),
+            )?;
+            write_formula_cell(
+                worksheet,
+                *row,
+                3,
+                &format!(
+                    "=IF({conversions_total}=0,0,C{}/{conversions_total})",
+                    *row + 1
+                ),
+                &share_of_total(group.conversions, total_conversions).to_string(),
+                &percent_format(),
+            )?;
+        } else {
+            worksheet.write_number_with_format(*row, 1, group.total as f64, &count_format())?;
+            worksheet.write_number_with_format(
+                *row,
+                2,
+                group.conversions as f64,
+                &count_format(),
+            )?;
+            worksheet.write_number_with_format(
+                *row,
+                3,
+                share_of_total(group.conversions, total_conversions),
+                &percent_format(),
+            )?;
+        }
         *row += 1;
     }
     let last_data_row = *row - 1;
 
     worksheet.write_string_with_format(*row, 0, "Total", &total_format())?;
-    worksheet.write_number_with_format(*row, 1, total_records as f64, &count_format())?;
-    worksheet.write_number_with_format(*row, 2, total_conversions as f64, &count_format())?;
-    worksheet.write_number_with_format(
-        *row,
-        3,
-        share_of_total(total_conversions, total_conversions),
-        &percent_format(),
-    )?;
+    if let Some(filter) = filter {
+        let layout = &filter.layout;
+        write_formula_cell(
+            worksheet,
+            *row,
+            1,
+            &format!("={}", layout.sumif(layout.leads_col)),
+            &total_records.to_string(),
+            &count_format(),
+        )?;
+        write_formula_cell(
+            worksheet,
+            *row,
+            2,
+            &format!("={}", layout.sumif(layout.conversions_col)),
+            &total_conversions.to_string(),
+            &count_format(),
+        )?;
+        write_formula_cell(
+            worksheet,
+            *row,
+            3,
+            &format!("=IF(C{}=0,0,1)", *row + 1),
+            if total_conversions == 0 { "0" } else { "1" },
+            &percent_format(),
+        )?;
+    } else {
+        worksheet.write_number_with_format(*row, 1, total_records as f64, &count_format())?;
+        worksheet.write_number_with_format(*row, 2, total_conversions as f64, &count_format())?;
+        worksheet.write_number_with_format(
+            *row,
+            3,
+            share_of_total(total_conversions, total_conversions),
+            &percent_format(),
+        )?;
+    }
     *row += 1;
 
     worksheet.merge_range(
@@ -1318,13 +2358,22 @@ fn write_group_section(
         0,
         *row,
         4,
-        "El porcentaje representa la participación de cada grupo sobre el total de conversiones de esta sección.",
+        "El porcentaje representa la participación de cada grupo sobre el total de ventas realizadas de esta sección.",
         &note_format(),
     )?;
     *row += 1;
 
     if with_chart {
-        let chart = group_chart(title, COMMERCIAL_SHEET, first_data_row, last_data_row, 0, 2);
+        let chart = bar_chart(
+            title,
+            "Ventas realizadas",
+            COMMERCIAL_SHEET,
+            first_data_row,
+            last_data_row,
+            0,
+            2,
+            &[],
+        );
         worksheet.insert_chart_with_offset(section_row, 5, &chart, 8, 8)?;
     }
 
@@ -1332,12 +2381,15 @@ fn write_group_section(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_matrix(
     worksheet: &mut Worksheet,
     row: &mut u32,
     title: &str,
     breakdown: &DimensionBreakdown,
     groups: Option<&[GroupBreakdown]>,
+    filter: Option<&FilterContext>,
+    filter_cols: Option<&[u16]>,
 ) -> Result<(), ReportError> {
     worksheet.merge_range(*row, 0, *row, 5, title, &section_format())?;
     *row += 1;
@@ -1381,8 +2433,10 @@ fn write_matrix(
     let total_column = (breakdown.buckets.len() + 1) as u16;
     worksheet.write_string_with_format(*row, total_column, "Total", &header_format())?;
     *row += 1;
+    let first_data_row = *row;
 
     for group in groups {
+        let excel_row = *row + 1;
         worksheet.write_string(*row, 0, &group.label)?;
         for (index, bucket) in breakdown.buckets.iter().enumerate() {
             let count = group
@@ -1391,6 +2445,112 @@ fn write_matrix(
                 .find(|candidate| candidate.key == bucket.key)
                 .map(|candidate| candidate.count)
                 .unwrap_or(0);
+
+            if let (Some(filter), Some(column)) = (
+                filter,
+                filter_cols.and_then(|columns| columns.get(index).copied()),
+            ) {
+                let layout = &filter.layout;
+                write_formula_cell(
+                    worksheet,
+                    *row,
+                    (index + 1) as u16,
+                    &format!(
+                        "=IF(OR(ResponsableSeleccionado=\"{ALL_RESPONSIBLES}\",ResponsableSeleccionado=$A{excel_row}),{},\"\")",
+                        layout.sumif_by_row(column, *row)
+                    ),
+                    &count.to_string(),
+                    &count_format(),
+                )?;
+            } else {
+                worksheet.write_number_with_format(
+                    *row,
+                    (index + 1) as u16,
+                    count as f64,
+                    &count_format(),
+                )?;
+            }
+        }
+
+        if let Some(filter) = filter {
+            let leads = filter.layout.sumif_by_row(filter.layout.leads_col, *row);
+            write_formula_cell(
+                worksheet,
+                *row,
+                total_column,
+                &format!(
+                    "=IF(OR(ResponsableSeleccionado=\"{ALL_RESPONSIBLES}\",ResponsableSeleccionado=$A{excel_row}),{leads},\"\")"
+                ),
+                &group.total.to_string(),
+                &count_format(),
+            )?;
+        } else {
+            worksheet.write_number_with_format(
+                *row,
+                total_column,
+                group.total as f64,
+                &count_format(),
+            )?;
+        }
+        *row += 1;
+    }
+    let last_data_row = *row - 1;
+
+    worksheet.write_string_with_format(*row, 0, "Total", &total_format())?;
+    if let Some(filter) = filter {
+        let layout = &filter.layout;
+        for (index, bucket) in breakdown.buckets.iter().enumerate() {
+            if let Some(column) = filter_cols.and_then(|columns| columns.get(index).copied()) {
+                write_formula_cell(
+                    worksheet,
+                    *row,
+                    (index + 1) as u16,
+                    &format!("={}", layout.sumif(column)),
+                    &bucket.count.to_string(),
+                    &count_format(),
+                )?;
+            } else {
+                let count: usize = groups
+                    .iter()
+                    .map(|group| {
+                        group
+                            .buckets
+                            .iter()
+                            .find(|candidate| candidate.key == bucket.key)
+                            .map(|candidate| candidate.count)
+                            .unwrap_or(0)
+                    })
+                    .sum();
+                worksheet.write_number_with_format(
+                    *row,
+                    (index + 1) as u16,
+                    count as f64,
+                    &count_format(),
+                )?;
+            }
+        }
+        let grand_total: usize = groups.iter().map(|group| group.total).sum();
+        write_formula_cell(
+            worksheet,
+            *row,
+            total_column,
+            &format!("={}", layout.sumif(layout.leads_col)),
+            &grand_total.to_string(),
+            &count_format(),
+        )?;
+    } else {
+        for (index, bucket) in breakdown.buckets.iter().enumerate() {
+            let count: usize = groups
+                .iter()
+                .map(|group| {
+                    group
+                        .buckets
+                        .iter()
+                        .find(|candidate| candidate.key == bucket.key)
+                        .map(|candidate| candidate.count)
+                        .unwrap_or(0)
+                })
+                .sum();
             worksheet.write_number_with_format(
                 *row,
                 (index + 1) as u16,
@@ -1398,38 +2558,37 @@ fn write_matrix(
                 &count_format(),
             )?;
         }
+        let grand_total: usize = groups.iter().map(|group| group.total).sum();
         worksheet.write_number_with_format(
             *row,
             total_column,
-            group.total as f64,
+            grand_total as f64,
             &count_format(),
         )?;
-        *row += 1;
+    }
+    *row += 1;
+
+    if filter.is_some() {
+        let muted = Format::new()
+            .set_font_size(10.0)
+            .set_font_color(Color::RGB(0x94A3B8));
+        let rule = format!(
+            "=AND(ResponsableSeleccionado<>\"{ALL_RESPONSIBLES}\",$A{}<>ResponsableSeleccionado)",
+            first_data_row + 1
+        );
+        let conditional = ConditionalFormatFormula::new()
+            .set_rule(rule.as_str())
+            .set_format(&muted);
+        worksheet.add_conditional_format(
+            first_data_row,
+            0,
+            last_data_row,
+            total_column,
+            &conditional,
+        )?;
     }
 
-    worksheet.write_string_with_format(*row, 0, "Total", &total_format())?;
-    for (index, bucket) in breakdown.buckets.iter().enumerate() {
-        let count: usize = groups
-            .iter()
-            .map(|group| {
-                group
-                    .buckets
-                    .iter()
-                    .find(|candidate| candidate.key == bucket.key)
-                    .map(|candidate| candidate.count)
-                    .unwrap_or(0)
-            })
-            .sum();
-        worksheet.write_number_with_format(
-            *row,
-            (index + 1) as u16,
-            count as f64,
-            &count_format(),
-        )?;
-    }
-    let grand_total: usize = groups.iter().map(|group| group.total).sum();
-    worksheet.write_number_with_format(*row, total_column, grand_total as f64, &count_format())?;
-    *row += 2;
+    *row += 1;
     Ok(())
 }
 
@@ -1437,8 +2596,9 @@ fn write_estimated_value(
     worksheet: &mut Worksheet,
     row: &mut u32,
     metrics: &ReportMetrics,
+    filter: Option<&FilterContext>,
 ) -> Result<(), ReportError> {
-    worksheet.merge_range(*row, 0, *row, 3, "Valor estimado", &section_format())?;
+    worksheet.merge_range(*row, 0, *row, 3, "Valor de cotización", &section_format())?;
     *row += 1;
 
     let Some(estimated) = &metrics.estimated_value else {
@@ -1447,52 +2607,121 @@ fn write_estimated_value(
             0,
             *row,
             3,
-            "No se detectó una columna de valor estimado; se omitió este análisis.",
+            "No se detectó una columna de valor de cotización; se omitió este análisis.",
             &note_format(),
         )?;
         *row += 2;
         return Ok(());
     };
 
-    write_header_row(worksheet, *row, &["Métrica", "Valor"])?;
+    write_header_row(worksheet, *row, &["Métrica", "Resultado"])?;
     *row += 1;
 
-    worksheet.write_string(*row, 0, "Registros con valor válido")?;
-    worksheet.write_number_with_format(*row, 1, estimated.valid_count as f64, &count_format())?;
-    *row += 1;
-    worksheet.write_string(*row, 0, "Registros con valor vacío")?;
-    worksheet.write_number_with_format(*row, 1, estimated.empty_count as f64, &count_format())?;
-    *row += 1;
-    worksheet.write_string(*row, 0, "Registros con valor inválido")?;
-    worksheet.write_number_with_format(*row, 1, estimated.invalid_count as f64, &count_format())?;
-    *row += 1;
-    worksheet.write_string(*row, 0, "Suma de valores válidos")?;
-    if let Some(sum) = estimated.sum {
-        worksheet.write_number_with_format(*row, 1, sum, &decimal_format())?;
-    } else {
-        worksheet.write_string_with_format(*row, 1, "Sin datos", &note_format())?;
-    }
-    *row += 1;
-    worksheet.write_string(*row, 0, "Promedio de valores válidos")?;
-    if let Some(average) = estimated.average {
-        worksheet.write_number_with_format(*row, 1, average, &decimal_format())?;
-    } else {
-        worksheet.write_string_with_format(*row, 1, "Sin datos", &note_format())?;
-    }
-    *row += 1;
+    let rows = [
+        "Leads con valor de cotización",
+        "Leads sin valor de cotización",
+        "Leads con valor no reconocido",
+        "Suma de valores de los leads",
+        "Promedio de valor por lead",
+    ];
 
+    for (index, label) in rows.iter().enumerate() {
+        worksheet.write_string(*row, 0, *label)?;
+        if let Some(filter) = filter {
+            let layout = &filter.layout;
+            let valid = layout.sumif(layout.estimated_valid_col);
+            let sum = layout.sumif(layout.estimated_sum_col);
+            let (formula, cached) = match index {
+                0 => (format!("={valid}"), estimated.valid_count.to_string()),
+                1 => (
+                    format!("={}", layout.sumif(layout.estimated_empty_col)),
+                    estimated.empty_count.to_string(),
+                ),
+                2 => (
+                    format!("={}", layout.sumif(layout.estimated_invalid_col)),
+                    estimated.invalid_count.to_string(),
+                ),
+                3 => (
+                    format!("=IF({valid}=0,\"Sin datos\",{sum})"),
+                    estimated
+                        .sum
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "Sin datos".to_string()),
+                ),
+                _ => (
+                    format!("=IF({valid}=0,\"Sin datos\",{sum}/{valid})"),
+                    estimated
+                        .average
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "Sin datos".to_string()),
+                ),
+            };
+            let format = if index < 3 {
+                count_format()
+            } else {
+                decimal_format()
+            };
+            write_formula_cell(worksheet, *row, 1, &formula, &cached, &format)?;
+        } else {
+            match index {
+                0 => {
+                    worksheet.write_number_with_format(
+                        *row,
+                        1,
+                        estimated.valid_count as f64,
+                        &count_format(),
+                    )?;
+                }
+                1 => {
+                    worksheet.write_number_with_format(
+                        *row,
+                        1,
+                        estimated.empty_count as f64,
+                        &count_format(),
+                    )?;
+                }
+                2 => {
+                    worksheet.write_number_with_format(
+                        *row,
+                        1,
+                        estimated.invalid_count as f64,
+                        &count_format(),
+                    )?;
+                }
+                3 => match estimated.sum {
+                    Some(sum) => {
+                        worksheet.write_number_with_format(*row, 1, sum, &decimal_format())?;
+                    }
+                    None => {
+                        worksheet.write_string_with_format(*row, 1, "Sin datos", &note_format())?;
+                    }
+                },
+                _ => match estimated.average {
+                    Some(average) => {
+                        worksheet.write_number_with_format(*row, 1, average, &decimal_format())?;
+                    }
+                    None => {
+                        worksheet.write_string_with_format(*row, 1, "Sin datos", &note_format())?;
+                    }
+                },
+            }
+        }
+        *row += 1;
+    }
+
+    *row += 1;
+    write_estimated_value_help(worksheet, row, &estimated.invalid_samples, 3)?;
     worksheet.merge_range(
         *row,
         0,
         *row,
         3,
-        "El valor estimado proviene del CSV y no representa facturación real. Un valor vacío no se cuenta como cero.",
+        "El valor de cotización proviene de la columna de valor de cotización del CSV y no representa facturación real.",
         &note_format(),
     )?;
     *row += 2;
     Ok(())
 }
-
 fn headers_support_excel_table(headers: &[String]) -> bool {
     if headers.is_empty() {
         return false;
@@ -1663,6 +2892,85 @@ enum FollowUpColumn {
     DateStatus,
 }
 
+fn write_reading_guide(
+    workbook: &mut Workbook,
+    metrics: &ReportMetrics,
+) -> Result<(), ReportError> {
+    let worksheet = workbook.add_worksheet();
+    worksheet.set_name(GUIDE_SHEET)?;
+    worksheet.set_tab_color(Color::RGB(0x64748B));
+    worksheet.set_column_width(0, 26.0)?;
+    worksheet.set_column_width(1, 58.0)?;
+    worksheet.set_column_width(2, 58.0)?;
+
+    let mut row = 0u32;
+    worksheet.merge_range(
+        row,
+        0,
+        row,
+        2,
+        "Guía de lectura del reporte",
+        &title_format(),
+    )?;
+    row += 1;
+    worksheet.merge_range(
+        row,
+        0,
+        row,
+        2,
+        "Los indicadores se calculan solo sobre los registros incluidos después de la limpieza. Este reporte no representa facturación ni unidades vendidas.",
+        &note_format(),
+    )?;
+    row += 2;
+
+    worksheet.merge_range(
+        row,
+        0,
+        row,
+        2,
+        "Cómo interpretar cada valor",
+        &section_format(),
+    )?;
+    row += 1;
+    write_header_row(
+        worksheet,
+        row,
+        &["Concepto", "Qué significa", "Cómo se calcula o qué incluye"],
+    )?;
+    row += 1;
+
+    for entry in build_report_guide(metrics, ReportGuideFormat::Spreadsheet) {
+        worksheet.write_string_with_format(row, 0, entry.concept, &guide_concept_format())?;
+        worksheet.write_string_with_format(row, 1, &entry.meaning, &guide_text_format())?;
+        worksheet.write_string_with_format(row, 2, &entry.calculation, &guide_text_format())?;
+
+        // Excel does not auto-fit wrapped rows on every viewer, so reserve
+        // enough height for the longest of the two explanatory columns.
+        let longest = entry
+            .meaning
+            .chars()
+            .count()
+            .max(entry.calculation.chars().count());
+        let lines = (longest as f64 / 52.0).ceil().max(1.0);
+        worksheet.set_row_height(row, 13.0 * lines + 4.0)?;
+        row += 1;
+    }
+
+    row += 1;
+    worksheet.merge_range(
+        row,
+        0,
+        row,
+        2,
+        "Los leads sin valor de cotización nunca se suman como cero. Los valores no reconocidos se excluyen y se reportan en Advertencias y notas. El archivo CSV original no se modifica.",
+        &note_format(),
+    )?;
+
+    worksheet.set_freeze_panes(4, 0)?;
+    worksheet.set_zoom(90);
+    Ok(())
+}
+
 fn write_follow_up(workbook: &mut Workbook, data: &ReportData<'_>) -> Result<(), ReportError> {
     let worksheet = workbook.add_worksheet();
     worksheet.set_name(FOLLOW_UP_SHEET)?;
@@ -1759,24 +3067,24 @@ fn write_follow_up(workbook: &mut Workbook, data: &ReportData<'_>) -> Result<(),
         0,
         row,
         5,
-        "Se listan los registros que no están marcados como conversión. La fecha más próxima usa solo columnas de seguimiento y sirve únicamente para ordenar; no se infiere un estado de vencimiento.",
+        "Se listan los registros que no están marcados como venta. La fecha más próxima usa solo columnas de seguimiento y sirve únicamente para ordenar; no se infiere un estado de vencimiento.",
         &note_format(),
     )?;
     row += 1;
 
     let summary = if date_columns.is_empty() {
         format!(
-            "Registros no convertidos: {}. No se detectaron columnas de fecha; todos aparecen como «Sin fecha».",
+            "Registros sin venta: {}. No se detectaron columnas de fecha; todos aparecen como «Sin fecha».",
             entries.len()
         )
     } else if !has_follow_up_columns {
         format!(
-            "Registros no convertidos: {}. No se detectaron columnas de seguimiento; las fechas de referencia se muestran solo como contexto y todos aparecen como «Sin fecha».",
+            "Registros sin venta: {}. No se detectaron columnas de seguimiento; las fechas de referencia se muestran solo como contexto y todos aparecen como «Sin fecha».",
             entries.len()
         )
     } else {
         format!(
-            "Registros no convertidos: {} · Con fecha: {} · Con fecha y valores inválidos: {} · Fecha inválida: {} · Sin fecha: {}",
+            "Registros sin venta: {} · Con fecha: {} · Con fecha y valores no reconocidos: {} · Fecha inválida: {} · Sin fecha: {}",
             entries.len(),
             with_date,
             with_mixed,
@@ -1934,7 +3242,7 @@ fn write_follow_up(workbook: &mut Workbook, data: &ReportData<'_>) -> Result<(),
                 },
                 FollowUpColumn::DateStatus => {
                     let status = match (entry.earliest.is_some(), entry.has_invalid_follow_up) {
-                        (true, true) => "Con fecha y valores inválidos",
+                        (true, true) => "Con fecha y valores no reconocidos",
                         (true, false) => "Con fecha",
                         (false, true) => "Fecha inválida",
                         (false, false) => "Sin fecha",

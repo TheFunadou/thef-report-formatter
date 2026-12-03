@@ -309,7 +309,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
             {currentStep === 2 && (
               <StepDimensionEditor
                 title="Estatus Comerciales"
-                description="Define los estados de tus prospectos, sus colores y marca cuáles representan venta o conversión para calcular la tasa de éxito."
+                description="Define los estados de tus prospectos, sus colores y marca cuáles representan una venta realizada para calcular la tasa de venta."
                 dimension="status"
                 categories={statuses}
                 onChangeCategories={setStatuses}

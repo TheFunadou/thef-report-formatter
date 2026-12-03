@@ -1,8 +1,10 @@
 import type { AppSettings, DimensionCategory } from '../types/dimensions'
 import type { CsvFileMetadata, CsvPreviewData } from '../types/csv'
 import type { SourceFileItem } from '../types/sourceFiles'
+import type { GeneratedReportItem } from '../types/library'
 import type { CleaningRules, CleaningSummary } from '../types/cleaning'
 import type { ExportReportInput, ExportReportResult } from '../types/report'
+import type { UpdateContext, UpdatePreferences } from '../types/updates'
 
 /**
  * Tauri API wrapper allowing mocking in tests without requiring real Tauri runtime.
@@ -160,6 +162,25 @@ export async function validateExportFolderApi(path: string): Promise<void> {
   return await invokeCommand<void>('validate_export_folder', { path })
 }
 
+// Update preferences and platform capabilities
+export async function getUpdatePreferencesApi(): Promise<UpdatePreferences> {
+  return await invokeCommand<UpdatePreferences>('get_update_preferences')
+}
+
+export async function saveUpdatePreferencesApi(
+  preferences: UpdatePreferences
+): Promise<void> {
+  return await invokeCommand<void>('save_update_preferences', { preferences })
+}
+
+export async function getUpdateContextApi(): Promise<UpdateContext> {
+  return await invokeCommand<UpdateContext>('get_update_context')
+}
+
+export async function openReleasePageApi(): Promise<void> {
+  return await invokeCommand<void>('open_release_page')
+}
+
 export async function getDimensionCategoriesApi(
   dimension?: string
 ): Promise<DimensionCategory[]> {
@@ -286,6 +307,41 @@ export async function cleanMissingSourcesApi(): Promise<number> {
 
 export async function clearSourceLibraryApi(): Promise<void> {
   return await invokeCommand<void>('clear_source_library')
+}
+
+export async function openSourceFileApi(id: string): Promise<void> {
+  return await invokeCommand<void>('open_source_file', { id })
+}
+
+export async function revealSourceFileInFolderApi(id: string): Promise<void> {
+  return await invokeCommand<void>('reveal_source_file_in_folder', { id })
+}
+
+// Generated Reports Library APIs
+export async function listGeneratedReportsApi(
+  query?: string
+): Promise<GeneratedReportItem[]> {
+  return await invokeCommand<GeneratedReportItem[]>('list_generated_reports', { query })
+}
+
+export async function deleteGeneratedReportApi(id: string): Promise<void> {
+  return await invokeCommand<void>('delete_generated_report', { id })
+}
+
+export async function cleanMissingGeneratedReportsApi(): Promise<number> {
+  return await invokeCommand<number>('clean_missing_generated_reports')
+}
+
+export async function clearGeneratedReportsApi(): Promise<void> {
+  return await invokeCommand<void>('clear_generated_reports')
+}
+
+export async function openGeneratedReportApi(id: string): Promise<void> {
+  return await invokeCommand<void>('open_generated_report', { id })
+}
+
+export async function revealGeneratedReportInFolderApi(id: string): Promise<void> {
+  return await invokeCommand<void>('reveal_generated_report_in_folder', { id })
 }
 
 // Report export APIs

@@ -267,7 +267,7 @@ export const OnboardingWelcome: React.FC<OnboardingWelcomeProps> = ({
                 </p>
               </div>
               <div className="text-right">
-                <p className="font-mono text-[10px] text-ink-500">Conversiones</p>
+                <p className="font-mono text-[10px] text-ink-500">Ventas realizadas</p>
                 <p className="tnum text-sm font-semibold text-signal-700">32 · 12.9%</p>
               </div>
             </div>

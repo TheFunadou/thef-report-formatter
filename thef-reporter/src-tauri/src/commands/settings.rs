@@ -104,11 +104,7 @@ pub fn validate_export_folder_path(path: &str) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
-    let probe = folder.join(format!(
-        ".thef-write-test-{}-{}",
-        std::process::id(),
-        stamp
-    ));
+    let probe = folder.join(format!(".thef-write-test-{}-{}", std::process::id(), stamp));
 
     match fs::write(&probe, b"ok") {
         Ok(_) => {

@@ -1,4 +1,7 @@
-use crate::domain::models::{AppSettings, DimensionCategory, SourceFileItem, Theme};
+use crate::domain::models::{
+    AppSettings, DimensionCategory, GeneratedReportItem, SourceFileItem, Theme, UpdatePreferences,
+};
+use crate::domain::report::ReportFormat;
 use rusqlite::{Connection, Result, params};
 use std::fs;
 use std::path::Path;
@@ -58,6 +61,25 @@ impl Database {
                 modified_at TEXT,
                 content_hash TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS generated_reports (
+                id TEXT PRIMARY KEY,
+                source_route TEXT NOT NULL,
+                source_file_name TEXT NOT NULL,
+                report_route TEXT NOT NULL,
+                report_file_name TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                format TEXT NOT NULL CHECK (format IN ('xlsx', 'pdf')),
+                total_records INTEGER NOT NULL DEFAULT 0,
+                conversion_records INTEGER NOT NULL DEFAULT 0,
+                generated_at TEXT NOT NULL,
+                file_size INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(report_route)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_generated_reports_generated_at
+                ON generated_reports(generated_at DESC);
             ",
         )?;
         Ok(())
@@ -212,6 +234,50 @@ impl Database {
             },
         )?;
         self.set_setting("theme", settings.theme.as_str())?;
+        Ok(())
+    }
+
+    pub fn get_update_preferences(&self) -> Result<UpdatePreferences> {
+        let auto_check = self
+            .get_setting("updates_auto_check")?
+            .map(|value| value != "false" && value != "0")
+            .unwrap_or(true);
+        let last_checked_at = self.get_setting("updates_last_checked_at")?;
+
+        Ok(UpdatePreferences {
+            auto_check,
+            last_checked_at,
+        })
+    }
+
+    pub fn save_update_preferences(&self, preferences: &UpdatePreferences) -> Result<()> {
+        if let Some(value) = preferences.last_checked_at.as_deref() {
+            chrono::DateTime::parse_from_rfc3339(value).map_err(|_| {
+                rusqlite::Error::InvalidParameterName(
+                    "last_checked_at must be a valid RFC 3339 timestamp".into(),
+                )
+            })?;
+        }
+
+        self.set_setting(
+            "updates_auto_check",
+            if preferences.auto_check {
+                "true"
+            } else {
+                "false"
+            },
+        )?;
+
+        match preferences.last_checked_at.as_deref() {
+            Some(value) => self.set_setting("updates_last_checked_at", value)?,
+            None => {
+                self.conn.execute(
+                    "DELETE FROM app_settings WHERE key = ?1",
+                    params!["updates_last_checked_at"],
+                )?;
+            }
+        }
+
         Ok(())
     }
 
@@ -528,6 +594,21 @@ impl Database {
         Ok(items)
     }
 
+    /// Resolves a source by its library id so commands can open a CSV without
+    /// trusting a path sent by the frontend.
+    pub fn get_source_file_by_id(&self, id: &str) -> Result<Option<SourceFileItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, source_route, original_file_name, alias, added_at, last_seen_at, file_size, modified_at
+             FROM source_files WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query(params![id])?;
+
+        match rows.next()? {
+            Some(row) => Ok(Some(source_file_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn update_source_file_alias(&self, id: &str, alias: Option<&str>) -> Result<()> {
         self.conn.execute(
             "UPDATE source_files SET alias = ?1 WHERE id = ?2",
@@ -576,6 +657,135 @@ impl Database {
 
     pub fn clear_all_source_files(&self) -> Result<()> {
         self.conn.execute("DELETE FROM source_files", [])?;
+        Ok(())
+    }
+
+    /// Registers a generated report, replacing the metadata of the same route.
+    ///
+    /// Overwriting a confirmed report updates its existing row and keeps the
+    /// library id stable so open actions in the UI keep working.
+    pub fn upsert_generated_report(
+        &self,
+        report: &GeneratedReportItem,
+    ) -> Result<GeneratedReportItem> {
+        let existing_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM generated_reports WHERE report_route = ?1",
+                params![report.report_route],
+                |row| row.get(0),
+            )
+            .ok();
+        let id = existing_id.unwrap_or_else(|| format!("rep-{}", uuid_simple()));
+
+        self.conn.execute(
+            "INSERT INTO generated_reports (
+                id, source_route, source_file_name, report_route, report_file_name,
+                folder, format, total_records, conversion_records, generated_at, file_size
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(report_route) DO UPDATE SET
+                source_route = excluded.source_route,
+                source_file_name = excluded.source_file_name,
+                report_file_name = excluded.report_file_name,
+                folder = excluded.folder,
+                format = excluded.format,
+                total_records = excluded.total_records,
+                conversion_records = excluded.conversion_records,
+                generated_at = excluded.generated_at,
+                file_size = excluded.file_size",
+            params![
+                id,
+                report.source_route,
+                report.source_file_name,
+                report.report_route,
+                report.report_file_name,
+                report.folder,
+                report.format.extension(),
+                report.total_records as i64,
+                report.conversion_records as i64,
+                report.generated_at,
+                report.file_size.map(|size| size as i64),
+            ],
+        )?;
+
+        self.get_generated_report_by_id(&id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    pub fn get_generated_reports(
+        &self,
+        search_query: Option<&str>,
+    ) -> Result<Vec<GeneratedReportItem>> {
+        let mut items = Vec::new();
+
+        let query = if search_query.is_some() {
+            "SELECT id, source_route, source_file_name, report_route, report_file_name,
+                    folder, format, total_records, conversion_records, generated_at, file_size
+             FROM generated_reports
+             WHERE report_file_name LIKE ?1
+                OR source_file_name LIKE ?1
+                OR folder LIKE ?1
+                OR report_route LIKE ?1
+             ORDER BY generated_at DESC, created_at DESC"
+        } else {
+            "SELECT id, source_route, source_file_name, report_route, report_file_name,
+                    folder, format, total_records, conversion_records, generated_at, file_size
+             FROM generated_reports
+             ORDER BY generated_at DESC, created_at DESC"
+        };
+
+        let mut stmt = self.conn.prepare(query)?;
+        let rows = if let Some(q) = search_query {
+            let pattern = format!("%{}%", q);
+            stmt.query(params![pattern])?
+        } else {
+            stmt.query([])?
+        };
+
+        let mut mapped_rows = rows;
+        while let Some(row) = mapped_rows.next()? {
+            items.push(generated_report_from_row(row)?);
+        }
+
+        Ok(items)
+    }
+
+    pub fn get_generated_report_by_id(&self, id: &str) -> Result<Option<GeneratedReportItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, source_route, source_file_name, report_route, report_file_name,
+                    folder, format, total_records, conversion_records, generated_at, file_size
+             FROM generated_reports WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query(params![id])?;
+
+        match rows.next()? {
+            Some(row) => Ok(Some(generated_report_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn delete_generated_report(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM generated_reports WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clean_missing_generated_reports(&self) -> Result<usize> {
+        let reports = self.get_generated_reports(None)?;
+        let mut removed_count = 0;
+
+        for report in reports {
+            if !report.is_available {
+                self.delete_generated_report(&report.id)?;
+                removed_count += 1;
+            }
+        }
+
+        Ok(removed_count)
+    }
+
+    pub fn clear_generated_reports(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM generated_reports", [])?;
         Ok(())
     }
 
@@ -839,6 +1049,46 @@ impl Database {
     }
 }
 
+fn source_file_from_row(row: &rusqlite::Row<'_>) -> Result<SourceFileItem> {
+    let route: String = row.get(1)?;
+    let size_int: Option<i64> = row.get(6)?;
+
+    Ok(SourceFileItem {
+        id: row.get(0)?,
+        source_route: route.clone(),
+        original_file_name: row.get(2)?,
+        alias: row.get(3)?,
+        added_at: row.get(4)?,
+        last_seen_at: row.get(5)?,
+        file_size: size_int.map(|size| size as u64),
+        modified_at: row.get(7)?,
+        is_available: Path::new(&route).exists(),
+    })
+}
+
+fn generated_report_from_row(row: &rusqlite::Row<'_>) -> Result<GeneratedReportItem> {
+    let report_route: String = row.get(3)?;
+    let format: String = row.get(6)?;
+    let total_records: i64 = row.get(7)?;
+    let conversion_records: i64 = row.get(8)?;
+    let file_size: Option<i64> = row.get(10)?;
+
+    Ok(GeneratedReportItem {
+        id: row.get(0)?,
+        source_route: row.get(1)?,
+        source_file_name: row.get(2)?,
+        report_route: report_route.clone(),
+        report_file_name: row.get(4)?,
+        folder: row.get(5)?,
+        format: ReportFormat::from_extension(&format),
+        total_records: total_records.max(0) as usize,
+        conversion_records: conversion_records.max(0) as usize,
+        generated_at: row.get(9)?,
+        file_size: file_size.map(|size| size.max(0) as u64),
+        is_available: Path::new(&report_route).exists(),
+    })
+}
+
 fn uuid_simple() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let d = SystemTime::now()
@@ -982,6 +1232,172 @@ mod tests {
         assert_eq!(marketing.display_name, "Marketing");
     }
 
+    fn report_item(
+        report_route: &str,
+        report_file_name: &str,
+        folder: &str,
+        source_file_name: &str,
+        generated_at: &str,
+    ) -> GeneratedReportItem {
+        GeneratedReportItem {
+            id: String::new(),
+            source_route: format!("/datos/{source_file_name}"),
+            source_file_name: source_file_name.into(),
+            report_route: report_route.into(),
+            report_file_name: report_file_name.into(),
+            folder: folder.into(),
+            format: ReportFormat::Xlsx,
+            total_records: 10,
+            conversion_records: 3,
+            generated_at: generated_at.into(),
+            file_size: Some(512),
+            is_available: true,
+        }
+    }
+
+    #[test]
+    fn test_generated_reports_lifecycle_and_upsert() {
+        let db = Database::new_in_memory().expect("failed to create db");
+        let temp = tempfile::tempdir().expect("temp dir");
+        let report_path = temp.path().join("reporte.xlsx");
+        std::fs::write(&report_path, b"xlsx").expect("write report");
+        let route = report_path.to_string_lossy().to_string();
+        let folder = temp.path().to_string_lossy().to_string();
+
+        let inserted = db
+            .upsert_generated_report(&report_item(
+                &route,
+                "reporte.xlsx",
+                &folder,
+                "leads.csv",
+                "2026-12-02 10:00",
+            ))
+            .expect("insert report");
+        assert!(inserted.id.starts_with("rep-"));
+        assert!(inserted.is_available);
+
+        assert_eq!(db.get_generated_reports(None).expect("list").len(), 1);
+        assert_eq!(
+            db.get_generated_reports(Some("reporte"))
+                .expect("search by report")
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.get_generated_reports(Some("leads.csv"))
+                .expect("search by source")
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.get_generated_reports(Some("missing"))
+                .expect("search miss")
+                .len(),
+            0
+        );
+
+        let mut update = inserted.clone();
+        update.id = "ignored-id".into();
+        update.total_records = 12;
+        update.conversion_records = 4;
+        update.generated_at = "2026-12-02 11:00".into();
+        let updated = db
+            .upsert_generated_report(&update)
+            .expect("upsert same route");
+
+        assert_eq!(updated.id, inserted.id);
+        assert_eq!(updated.total_records, 12);
+        assert_eq!(updated.conversion_records, 4);
+        assert_eq!(db.get_generated_reports(None).expect("list").len(), 1);
+        assert_eq!(
+            db.get_generated_report_by_id(&inserted.id)
+                .expect("get by id")
+                .expect("found")
+                .generated_at,
+            "2026-12-02 11:00"
+        );
+    }
+
+    #[test]
+    fn test_generated_reports_cleanup_only_deletes_references() {
+        let db = Database::new_in_memory().expect("failed to create db");
+        let temp = tempfile::tempdir().expect("temp dir");
+        let folder = temp.path().to_string_lossy().to_string();
+
+        let available_path = temp.path().join("disponible.pdf");
+        std::fs::write(&available_path, b"pdf").expect("write pdf");
+        let available_route = available_path.to_string_lossy().to_string();
+        let missing_route = temp.path().join("movido.pdf").to_string_lossy().to_string();
+
+        let mut available = report_item(
+            &available_route,
+            "disponible.pdf",
+            &folder,
+            "leads.csv",
+            "2026-12-02 10:00",
+        );
+        available.format = ReportFormat::Pdf;
+        let available = db.upsert_generated_report(&available).expect("insert");
+
+        db.upsert_generated_report(&report_item(
+            &missing_route,
+            "movido.pdf",
+            &folder,
+            "leads.csv",
+            "2026-12-02 09:00",
+        ))
+        .expect("insert missing");
+
+        assert_eq!(
+            db.clean_missing_generated_reports().expect("clean"),
+            1,
+            "only the orphan reference is removed"
+        );
+        assert!(available_path.exists(), "the report file is never deleted");
+        let remaining = db.get_generated_reports(None).expect("list");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, available.id);
+
+        db.delete_generated_report(&available.id).expect("delete");
+        assert!(available_path.exists(), "deleting a row keeps the file");
+        assert!(db.get_generated_reports(None).expect("list").is_empty());
+
+        db.upsert_generated_report(&report_item(
+            &available_route,
+            "disponible.pdf",
+            &folder,
+            "leads.csv",
+            "2026-12-02 10:00",
+        ))
+        .expect("insert again");
+        db.clear_generated_reports().expect("clear");
+        assert!(db.get_generated_reports(None).expect("list").is_empty());
+        assert!(available_path.exists(), "clearing rows keeps the file");
+    }
+
+    #[test]
+    fn test_get_source_file_by_id() {
+        let db = Database::new_in_memory().expect("failed to create db");
+        let temp = NamedTempFile::with_suffix(".csv").expect("create temp");
+
+        let added = db
+            .add_source_file(
+                &temp.path().to_string_lossy(),
+                "leads.csv",
+                Some("Leads"),
+                None,
+            )
+            .expect("add source");
+
+        let found = db
+            .get_source_file_by_id(&added.id)
+            .expect("get by id")
+            .expect("found");
+        assert_eq!(found.id, added.id);
+        assert_eq!(found.alias.as_deref(), Some("Leads"));
+        assert!(db.get_source_file_by_id("missing").expect("miss").is_none());
+    }
+
     #[test]
     fn test_complete_onboarding_persists_all_dimensions_and_settings() {
         let db = Database::new_in_memory().expect("failed to create db");
@@ -1014,6 +1430,45 @@ mod tests {
         assert_eq!(
             db.get_categories(Some("priority")).expect("priority").len(),
             5
+        );
+    }
+
+    #[test]
+    fn test_update_preferences_default_to_auto_check_enabled() {
+        let db = Database::new_in_memory().expect("failed to create db");
+
+        assert_eq!(
+            db.get_update_preferences().expect("get update preferences"),
+            UpdatePreferences {
+                auto_check: true,
+                last_checked_at: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_update_preferences_roundtrip_and_timestamp_validation() {
+        let db = Database::new_in_memory().expect("failed to create db");
+        let preferences = UpdatePreferences {
+            auto_check: false,
+            last_checked_at: Some("2026-12-02T18:30:00Z".into()),
+        };
+
+        db.save_update_preferences(&preferences)
+            .expect("save update preferences");
+        assert_eq!(
+            db.get_update_preferences().expect("get update preferences"),
+            preferences
+        );
+
+        let invalid = UpdatePreferences {
+            auto_check: true,
+            last_checked_at: Some("02/12/2026 18:30".into()),
+        };
+        assert!(db.save_update_preferences(&invalid).is_err());
+        assert_eq!(
+            db.get_update_preferences().expect("get update preferences"),
+            preferences
         );
     }
 }

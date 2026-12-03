@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 import type { SelectedCsvFile } from '../../../types/csv'
 import type { DimensionCategory } from '../../../types/dimensions'
+import type { LibraryTab } from '../../../types/library'
 import {
   DEFAULT_CLEANING_RULES,
   describeCleaningRules,
@@ -55,7 +56,7 @@ import { cn } from '../../../lib/utils'
 interface HomeScreenProps {
   exportPath: string
   onOpenSettings: () => void
-  onOpenLibrary?: () => void
+  onOpenLibrary?: (tab?: LibraryTab) => void
   statuses?: DimensionCategory[]
   initialFile?: {
     path: string
@@ -87,7 +88,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     return []
   })
   const [outputFileName, setOutputFileName] = useState('reporte_crm_clientes')
-  const [outputNameTouched, setOutputNameTouched] = useState(false)
+  const [reportTitle, setReportTitle] = useState('')
   const [format, setFormat] = useState<ReportFormat>('xlsx')
   const [customExportPath, setCustomExportPath] = useState(exportPath)
   const [isDragging, setIsDragging] = useState(false)
@@ -108,6 +109,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
   const isExportingRef = useRef(isExporting)
   const dropHandlerRef = useRef<(paths: string[]) => void>(() => {})
+  const outputNameTouchedRef = useRef(false)
 
   useEffect(() => {
     isExportingRef.current = isExporting
@@ -231,13 +233,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   }, [])
 
   useEffect(() => {
-    if (outputNameTouched) return
+    if (outputNameTouchedRef.current) return
     if (selectedFiles.length === 1) {
       setOutputFileName(`reporte_${csvStem(selectedFiles[0].name)}`)
     } else if (selectedFiles.length > 1) {
       setOutputFileName('reporte')
     }
-  }, [selectedFiles, outputNameTouched])
+  }, [selectedFiles])
 
   const handlePickFiles = async () => {
     if (isExporting) return
@@ -332,6 +334,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         path: primaryFile.path,
         rules: primaryRules,
         outputName: requestedName,
+        reportTitle,
         outputFolder: folder,
         overwrite,
         format,
@@ -366,6 +369,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       const outcome = await runBatchExport({
         files,
         baseName,
+        reportTitle,
         format,
         rulesFor: (file) => rulesSnapshot.get(file.path) ?? DEFAULT_CLEANING_RULES,
         exportFile: exportReportApi,
@@ -653,6 +657,36 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </div>
 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-12 xl:items-start">
+              <div className="min-w-0 md:col-span-2 xl:col-span-12">
+                <div className="flex items-center justify-between gap-3">
+                  <Label htmlFor="report-title">Título del reporte (opcional)</Label>
+                  <span className="font-mono text-[10.5px] text-ink-500">
+                    {reportTitle.length}/80
+                  </span>
+                </div>
+                <Input
+                  id="report-title"
+                  type="text"
+                  value={reportTitle}
+                  maxLength={80}
+                  disabled={isExporting}
+                  aria-describedby="report-title-help"
+                  onChange={(e) => {
+                    resetExportState()
+                    setReportTitle(e.target.value)
+                  }}
+                  placeholder="ej. Reporte de ventas de octubre"
+                />
+                <p
+                  id="report-title-help"
+                  className="mt-1 text-[10.5px] leading-4 text-ink-500"
+                >
+                  {isIndividualFlow
+                    ? 'Aparece en el reporte y en sus propiedades. Si lo dejas vacío, se usa «Reporte comercial».'
+                    : 'Se aplica a todos los reportes del lote. Si lo dejas vacío, se usa «Reporte comercial».'}
+                </p>
+              </div>
+
               <div className="min-w-0 md:col-span-2 xl:col-span-5">
                 <Label htmlFor="output-filename">
                   {isIndividualFlow
@@ -669,7 +703,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     aria-describedby="output-filename-help"
                     onChange={(e) => {
                       resetExportState()
-                      setOutputNameTouched(true)
+                      outputNameTouchedRef.current = true
                       setOutputFileName(e.target.value)
                     }}
                     placeholder="ej. reporte_clientes"
@@ -932,8 +966,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 {exportResult.totalRecords} registro
                 {exportResult.totalRecords === 1 ? '' : 's'} incluido
                 {exportResult.totalRecords === 1 ? '' : 's'} ·{' '}
-                {exportResult.conversionRecords} conversión
-                {exportResult.conversionRecords === 1 ? '' : 'es'} · {exportResult.elapsedMs} ms
+                {exportResult.conversionRecords} venta
+                {exportResult.conversionRecords === 1 ? ' realizada' : 's realizadas'} ·{' '}
+                {exportResult.elapsedMs} ms
               </p>
 
               {exportResult.warnings.length > 0 && (
@@ -963,9 +998,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   Mostrar en carpeta
                 </Button>
                 {onOpenLibrary && (
-                  <Button variant="ghost" size="sm" onClick={onOpenLibrary}>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => onOpenLibrary('reports')}
+                  >
                     <Library className="size-3.5" />
-                    Ver biblioteca
+                    Ver reportes
                   </Button>
                 )}
               </div>
@@ -1036,7 +1075,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           suggestedName={overwritePrompt.suggestedName}
           onReplace={() => runExport(true)}
           onUseAlternative={(name) => {
-            setOutputNameTouched(true)
+            outputNameTouchedRef.current = true
             setOutputFileName(name.replace(/\.(xlsx|pdf)$/i, ''))
             void runExport(false, name)
           }}

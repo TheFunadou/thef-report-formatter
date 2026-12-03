@@ -355,7 +355,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         <TabsContent value="status">
           <StepDimensionEditor
             title="Estatus comerciales"
-            description="Edita, elimina o agrega estatus según los usados en tu CRM. Recuerda marcar cuáles representan conversión."
+            description="Edita, elimina o agrega estatus según los usados en tu CRM. Recuerda marcar cuáles representan una venta realizada."
             dimension="status"
             categories={statuses}
             onChangeCategories={onUpdateStatuses}

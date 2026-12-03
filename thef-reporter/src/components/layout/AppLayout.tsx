@@ -2,6 +2,10 @@ import React, { useState } from 'react'
 import { AppSidebar, type NavSection } from './AppSidebar'
 import { FolderCheck, Menu } from 'lucide-react'
 import type { Theme } from '../../lib/theme'
+import { UpdateBanner } from '../../features/updates/UpdateBanner'
+import { useUpdates } from '../../features/updates/useUpdates'
+import { updateProgressPercent } from '../../features/updates/format'
+import type { UpdateStatusSummary } from '../../types/updates'
 
 interface AppLayoutProps {
   activeSection: NavSection
@@ -18,12 +22,16 @@ const sectionTitles: Record<NavSection, { title: string; subtitle: string }> = {
     subtitle: 'Convierte tus CSV comerciales en reportes Excel ejecutables',
   },
   files: {
-    title: 'Biblioteca de Archivos',
-    subtitle: 'Fuentes recientes y revinculación local de datos',
+    title: 'Biblioteca',
+    subtitle: 'Fuentes CSV, reportes generados y apertura directa de archivos',
   },
   settings: {
     title: 'Configuración de Preferencias',
     subtitle: 'Ruta de salida y personalización de estatus, prioridades y orígenes',
+  },
+  updates: {
+    title: 'Actualizaciones',
+    subtitle: 'Versión instalada, comprobación y descarga de nuevas versiones',
   },
 }
 
@@ -38,6 +46,14 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false)
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false)
   const currentInfo = sectionTitles[activeSection]
+  const updates = useUpdates()
+
+  const updateStatus: UpdateStatusSummary = {
+    status: updates.status,
+    installedVersion: updates.context?.currentVersion ?? '',
+    availableVersion: updates.available?.version ?? null,
+    progressPercent: updateProgressPercent(updates.progress),
+  }
 
   const handleSelectSection = (section: NavSection) => {
     onSelectSection(section)
@@ -55,6 +71,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
         onCloseMobile={() => setIsMobileMenuOpen(false)}
         theme={theme}
         onToggleTheme={onToggleTheme}
+        updateStatus={updateStatus}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -89,6 +106,10 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
             </div>
           </div>
         </header>
+
+        {activeSection !== 'updates' && (
+          <UpdateBanner onOpenUpdates={() => handleSelectSection('updates')} />
+        )}
 
         <main className="flex-1 overflow-y-auto">
           <div className="mx-auto w-full max-w-6xl px-4 py-5 sm:px-6 sm:py-6 lg:px-7 lg:py-7">

@@ -11,7 +11,10 @@ import { AppLayout } from './components/layout/AppLayout'
 import { HomeScreen } from './features/home/components/HomeScreen'
 import { LibraryScreen } from './features/library/components/LibraryScreen'
 import { SettingsScreen } from './features/settings/components/SettingsScreen'
+import { UpdatesProvider } from './features/updates/UpdatesProvider'
+import { UpdatesScreen } from './features/updates/UpdatesScreen'
 import type { NavSection } from './components/layout/AppSidebar'
+import type { LibraryTab } from './types/library'
 import {
   completeOnboardingApi,
   getAppSettingsApi,
@@ -27,6 +30,7 @@ export function App() {
   const [loading, setLoading] = useState(true)
   const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState(false)
   const [activeSection, setActiveSection] = useState<NavSection>('home')
+  const [libraryTab, setLibraryTab] = useState<LibraryTab>('sources')
 
   const [loadedFileFromLibrary, setLoadedFileFromLibrary] = useState<{
     path: string
@@ -159,6 +163,11 @@ export function App() {
     }
   }
 
+  const handleOpenLibrary = (tab?: LibraryTab) => {
+    if (tab) setLibraryTab(tab)
+    setActiveSection('files')
+  }
+
   const handleUpdateStatuses = async (updated: DimensionCategory[]) => {
     setStatuses(updated)
     try {
@@ -241,52 +250,58 @@ export function App() {
 
   // 2. Once completed, show main application layout with navigation
   return (
-    <AppLayout
-      activeSection={activeSection}
-      onSelectSection={setActiveSection}
-      exportPath={exportPath}
-      theme={theme}
-      onToggleTheme={handleToggleTheme}
-    >
-      {activeSection === 'home' && (
-        <HomeScreen
-          exportPath={exportPath}
-          onOpenSettings={() => setActiveSection('settings')}
-          onOpenLibrary={() => setActiveSection('files')}
-          initialFile={loadedFileFromLibrary}
-          onInitialFileConsumed={() => setLoadedFileFromLibrary(null)}
-          statuses={statuses}
-        />
-      )}
+    <UpdatesProvider>
+      <AppLayout
+        activeSection={activeSection}
+        onSelectSection={setActiveSection}
+        exportPath={exportPath}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+      >
+        {activeSection === 'home' && (
+          <HomeScreen
+            exportPath={exportPath}
+            onOpenSettings={() => setActiveSection('settings')}
+            onOpenLibrary={handleOpenLibrary}
+            initialFile={loadedFileFromLibrary}
+            onInitialFileConsumed={() => setLoadedFileFromLibrary(null)}
+            statuses={statuses}
+          />
+        )}
 
-      {activeSection === 'files' && (
-        <LibraryScreen
-          onLoadFileToHome={(file) => {
-            setLoadedFileFromLibrary(file)
-            setActiveSection('home')
-          }}
-        />
-      )}
+        {activeSection === 'files' && (
+          <LibraryScreen
+            activeTab={libraryTab}
+            onTabChange={setLibraryTab}
+            onLoadFileToHome={(file) => {
+              setLoadedFileFromLibrary(file)
+              setActiveSection('home')
+            }}
+          />
+        )}
 
-      {activeSection === 'settings' && (
-        <SettingsScreen
-          exportPath={exportPath}
-          suggestedExportPath={suggestedExportPath}
-          theme={theme}
-          onUpdateTheme={handleUpdateTheme}
-          onUpdateExportPath={handleUpdateExportPath}
-          statuses={statuses}
-          onUpdateStatuses={handleUpdateStatuses}
-          priorities={priorities}
-          onUpdatePriorities={handleUpdatePriorities}
-          sources={sources}
-          onUpdateSources={handleUpdateSources}
-          mediums={mediums}
-          onUpdateMediums={handleUpdateMediums}
-          onResetAllDefaults={handleResetAllDefaults}
-        />
-      )}
-    </AppLayout>
+        {activeSection === 'settings' && (
+          <SettingsScreen
+            exportPath={exportPath}
+            suggestedExportPath={suggestedExportPath}
+            theme={theme}
+            onUpdateTheme={handleUpdateTheme}
+            onUpdateExportPath={handleUpdateExportPath}
+            statuses={statuses}
+            onUpdateStatuses={handleUpdateStatuses}
+            priorities={priorities}
+            onUpdatePriorities={handleUpdatePriorities}
+            sources={sources}
+            onUpdateSources={handleUpdateSources}
+            mediums={mediums}
+            onUpdateMediums={handleUpdateMediums}
+            onResetAllDefaults={handleResetAllDefaults}
+          />
+        )}
+
+        {activeSection === 'updates' && <UpdatesScreen />}
+      </AppLayout>
+    </UpdatesProvider>
   )
 }
 

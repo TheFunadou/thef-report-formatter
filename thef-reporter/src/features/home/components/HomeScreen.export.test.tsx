@@ -72,7 +72,7 @@ describe('HomeScreen Individual export', () => {
     expect(await screen.findByText('Reporte generado')).toBeInTheDocument()
     expect(screen.getByText('reporte_crm_clientes.xlsx')).toBeInTheDocument()
     expect(screen.getByText(/4 registros incluidos/i)).toBeInTheDocument()
-    expect(screen.getByText(/1 conversión/i)).toBeInTheDocument()
+    expect(screen.getByText(/1 venta realizada/i)).toBeInTheDocument()
     expect(screen.getByText(/No se detectó la columna email/i)).toBeInTheDocument()
   })
 
@@ -272,6 +272,23 @@ describe('HomeScreen Individual export', () => {
 
     expect(screen.queryByText('Reporte generado')).not.toBeInTheDocument()
     expect(screen.getByDisplayValue('otro_nombre')).toBeInTheDocument()
+  })
+
+  it('sends the optional report title with the export', async () => {
+    const calls: Array<Record<string, unknown>> = []
+    registerMockCommand('export_report', (args: any) => {
+      calls.push(args)
+      return reportResult()
+    })
+
+    renderIndividual()
+    fireEvent.change(screen.getByLabelText(/Título del reporte/i), {
+      target: { value: '  Reporte   de ventas  ' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Procesar y Exportar/i }))
+
+    await waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0]).toMatchObject({ reportTitle: '  Reporte   de ventas  ' })
   })
 
   it('uses a manual folder for one export without changing the default', async () => {
@@ -534,6 +551,24 @@ describe('HomeScreen Multiple export', () => {
 
     expect(openFile).toHaveBeenCalledWith({ path: 'C:/Reportes/reporte_febrero.xlsx' })
     expect(revealFile).toHaveBeenCalledWith({ path: 'C:/Reportes/reporte_enero.xlsx' })
+  })
+
+  it('uses the same report title for every batch file', async () => {
+    const calls: Array<Record<string, unknown>> = []
+    registerMockCommand('export_report', (args: any) => {
+      calls.push(args)
+      return reportResult(String(args.outputName))
+    })
+
+    await renderMultipleFiles()
+    fireEvent.change(screen.getByLabelText(/Título del reporte/i), {
+      target: { value: 'Reporte mensual' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Procesar y Exportar/i }))
+    await waitFor(() => expect(screen.getByText('2 de 2')).toBeInTheDocument())
+
+    expect(calls).toHaveLength(2)
+    expect(calls.every((call) => call.reportTitle === 'Reporte mensual')).toBe(true)
   })
 
   it('uses the default folder for every batch report and does not offer a manual path', async () => {

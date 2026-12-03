@@ -17,9 +17,9 @@ describe('AppSidebar', () => {
 
     expect(screen.getByText('Inicio')).toBeInTheDocument()
     expect(screen.getByText('Importar y procesar CSV')).toBeInTheDocument()
-    expect(screen.getByText('Archivos')).toBeInTheDocument()
+    expect(screen.getByText('Biblioteca')).toBeInTheDocument()
     expect(screen.getByText('Configuración')).toBeInTheDocument()
-    expect(screen.getByText('Modo 100% offline')).toBeInTheDocument()
+    expect(screen.getByText('Datos 100% locales')).toBeInTheDocument()
   })
 
   it('triggers onSelectSection when a section is clicked', () => {
@@ -89,5 +89,53 @@ describe('AppSidebar', () => {
 
     const toggle = screen.getByRole('button', { name: /Cambiar a modo claro/i })
     expect(toggle).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('shows the available update and navigates to the updates section', () => {
+    const handleSelect = vi.fn()
+    render(
+      <AppSidebar
+        activeSection="home"
+        onSelectSection={handleSelect}
+        isCollapsed={false}
+        onToggleCollapse={vi.fn()}
+        theme="light"
+        onToggleTheme={vi.fn()}
+        updateStatus={{
+          status: 'available',
+          installedVersion: '1.1.0',
+          availableVersion: '1.2.0',
+          progressPercent: null,
+        }}
+      />
+    )
+
+    expect(screen.getByText('Actualización v1.2.0')).toBeInTheDocument()
+    expect(screen.getByText('Disponible para instalar')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Actualización v1.2.0/i }))
+    expect(handleSelect).toHaveBeenCalledWith('updates')
+  })
+
+  it('exposes the updates section with a title when collapsed', () => {
+    render(
+      <AppSidebar
+        activeSection="updates"
+        onSelectSection={vi.fn()}
+        isCollapsed
+        onToggleCollapse={vi.fn()}
+        theme="light"
+        onToggleTheme={vi.fn()}
+        updateStatus={{
+          status: 'ready',
+          installedVersion: '1.1.0',
+          availableVersion: '1.2.0',
+          progressPercent: null,
+        }}
+      />
+    )
+
+    const button = screen.getByRole('button', { name: /Actualizaciones/i })
+    expect(button).toHaveAttribute('title', 'Actualizaciones')
+    expect(button).toHaveAttribute('aria-current', 'page')
   })
 })

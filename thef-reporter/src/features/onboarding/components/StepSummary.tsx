@@ -52,16 +52,16 @@ export const StepSummary: React.FC<StepSummaryProps> = ({
           <div className="p-4">
             <div className="flex items-center gap-2 text-xs font-medium text-ink-700">
               <Award className="size-3.5 text-signal-600" />
-              Conversiones
+              Ventas realizadas
               <Badge tone="signal">{conversionStatuses.length}</Badge>
             </div>
             <p className="mt-1 text-[11px] leading-4 text-ink-500">
-              Estatus que cuentan como venta en la tasa de conversión.
+              Estatus que cuentan como venta en la tasa de venta.
             </p>
             <div className="mt-2 flex flex-wrap gap-1.5">
               {conversionStatuses.length === 0 && (
                 <span className="text-[11px] text-ink-500">
-                  Ningún estatus marcado como conversión.
+                  Ningún estatus marcado como venta.
                 </span>
               )}
               {conversionStatuses.map((status) => (

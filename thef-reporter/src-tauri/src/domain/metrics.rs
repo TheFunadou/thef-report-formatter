@@ -128,6 +128,55 @@ pub struct EstimatedValueByStatus {
     pub invalid_count: usize,
 }
 
+/// Estimated value grouped by product.
+///
+/// Every product keeps the same key, label and color used by the commercial
+/// product tables. `sum` stays `None` when the product has no valid amounts;
+/// empty and invalid cells are counted separately and never treated as zero.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EstimatedValueByProduct {
+    pub key: String,
+    pub label: String,
+    pub color_hex: String,
+    pub sum: Option<f64>,
+    pub valid_count: usize,
+    pub empty_count: usize,
+    pub invalid_count: usize,
+}
+
+/// One category inside a responsible detail block.
+///
+/// `total` counts records and `conversions` counts conversion records for the
+/// same responsible and bucket, so both dimensions reconcile with the group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponsibleBucketCount {
+    pub key: String,
+    pub label: String,
+    pub color_hex: String,
+    pub total: usize,
+    pub conversions: usize,
+}
+
+/// Aggregated detail for one responsible, used by the PDF executive report and
+/// by the hidden XLSX filter sheet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponsibleDetail {
+    pub label: String,
+    pub total: usize,
+    pub conversions: usize,
+    pub status: Vec<ResponsibleBucketCount>,
+    pub priority: Vec<ResponsibleBucketCount>,
+    pub source: Vec<ResponsibleBucketCount>,
+    pub medium: Vec<ResponsibleBucketCount>,
+    pub product: Vec<ResponsibleBucketCount>,
+    pub estimated_value: Option<EstimatedValueMetrics>,
+    pub estimated_by_status: Vec<EstimatedValueByStatus>,
+    pub estimated_by_product: Vec<EstimatedValueByProduct>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportMetrics {
@@ -149,8 +198,10 @@ pub struct ReportMetrics {
     pub conversions_by_priority: Option<Vec<GroupCount>>,
     pub status_by_responsible: Option<Vec<GroupBreakdown>>,
     pub priority_by_responsible: Option<Vec<GroupBreakdown>>,
+    pub responsible_details: Option<Vec<ResponsibleDetail>>,
     pub estimated_value: Option<EstimatedValueMetrics>,
     pub estimated_value_by_status: Option<Vec<EstimatedValueByStatus>>,
+    pub estimated_value_by_product: Option<Vec<EstimatedValueByProduct>>,
     pub warnings: Vec<String>,
 }
 
@@ -203,12 +254,12 @@ impl ReportMetrics {
 
         if let Some(rate) = self.conversion_rate {
             if self.total_records == 0 {
-                errors.push("La tasa de conversión no puede existir sin registros.".into());
+                errors.push("La tasa de venta no puede existir sin registros.".into());
             } else {
                 let expected = self.conversion_records as f64 / self.total_records as f64 * 100.0;
                 if (rate - expected).abs() > 1e-9 {
                     errors.push(format!(
-                        "La tasa de conversión ({rate:.4}) no coincide con el cálculo esperado ({expected:.4})."
+                        "La tasa de venta ({rate:.4}) no coincide con el cálculo esperado ({expected:.4})."
                     ));
                 }
             }
@@ -273,11 +324,15 @@ impl ReportMetrics {
             &mut errors,
         );
 
+        if let Some(details) = &self.responsible_details {
+            check_responsible_details(details, self, &mut errors);
+        }
+
         if let Some(estimated) = &self.estimated_value {
             let total = estimated.valid_count + estimated.empty_count + estimated.invalid_count;
             if total != self.total_records {
                 errors.push(format!(
-                    "El valor estimado clasificó {total} registros, pero el total es {}.",
+                    "El valor de cotización clasificó {total} registros, pero el total es {}.",
                     self.total_records
                 ));
             }
@@ -290,7 +345,7 @@ impl ReportMetrics {
                 .sum();
             if classified != self.total_records {
                 errors.push(format!(
-                    "El valor estimado por estatus clasificó {classified} registros, pero el total es {}.",
+                    "El valor de cotización por estatus clasificó {classified} registros, pero el total es {}.",
                     self.total_records
                 ));
             }
@@ -299,7 +354,7 @@ impl ReportMetrics {
                 let valid: usize = by_status.iter().map(|group| group.valid_count).sum();
                 if valid != overall.valid_count {
                     errors.push(format!(
-                        "El valor estimado por estatus suma {valid} valores válidos, pero el total es {}.",
+                        "El valor de cotización por estatus suma {valid} valores válidos, pero el total es {}.",
                         overall.valid_count
                     ));
                 }
@@ -309,7 +364,45 @@ impl ReportMetrics {
                     let tolerance = 1e-6 * expected.abs().max(1.0);
                     if (sum - expected).abs() > tolerance {
                         errors.push(format!(
-                            "El valor estimado por estatus suma {sum:.4}, pero el total es {expected:.4}."
+                            "El valor de cotización por estatus suma {sum:.4}, pero el total es {expected:.4}."
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(by_product) = &self.estimated_value_by_product {
+            let classified: usize = by_product
+                .iter()
+                .map(|group| group.valid_count + group.empty_count + group.invalid_count)
+                .sum();
+            if classified != self.total_records {
+                errors.push(format!(
+                    "El valor de cotización por producto clasificó {classified} registros, pero el total es {}.",
+                    self.total_records
+                ));
+            }
+
+            if let Some(overall) = &self.estimated_value {
+                let valid: usize = by_product.iter().map(|group| group.valid_count).sum();
+                let empty: usize = by_product.iter().map(|group| group.empty_count).sum();
+                let invalid: usize = by_product.iter().map(|group| group.invalid_count).sum();
+                if valid != overall.valid_count
+                    || empty != overall.empty_count
+                    || invalid != overall.invalid_count
+                {
+                    errors.push(
+                        "Los valores válidos, vacíos o inválidos por producto no coinciden con el total."
+                            .into(),
+                    );
+                }
+
+                let sum: f64 = by_product.iter().filter_map(|group| group.sum).sum();
+                if let Some(expected) = overall.sum {
+                    let tolerance = 1e-6 * expected.abs().max(1.0);
+                    if (sum - expected).abs() > tolerance {
+                        errors.push(format!(
+                            "El valor de cotización por producto suma {sum:.4}, pero el total es {expected:.4}."
                         ));
                     }
                 }
@@ -410,6 +503,210 @@ fn check_group_breakdowns(
     }
 }
 
+fn check_responsible_details(
+    details: &[ResponsibleDetail],
+    metrics: &ReportMetrics,
+    errors: &mut Vec<String>,
+) {
+    let total: usize = details.iter().map(|detail| detail.total).sum();
+    if total != metrics.total_records {
+        errors.push(format!(
+            "El detalle por responsable suma {total} registros, pero el total es {}.",
+            metrics.total_records
+        ));
+    }
+
+    let conversions: usize = details.iter().map(|detail| detail.conversions).sum();
+    if conversions != metrics.conversion_records {
+        errors.push(format!(
+            "El detalle por responsable suma {conversions} conversiones, pero el total es {}.",
+            metrics.conversion_records
+        ));
+    }
+
+    for detail in details {
+        if detail.conversions > detail.total {
+            errors.push(format!(
+                "El responsable «{}» declara más conversiones que registros.",
+                detail.label
+            ));
+        }
+
+        let dimensions = [
+            ("estatus", &detail.status, metrics.status.column.is_some()),
+            (
+                "prioridad",
+                &detail.priority,
+                metrics.priority.column.is_some(),
+            ),
+            ("origen", &detail.source, metrics.source.column.is_some()),
+            ("medio", &detail.medium, metrics.medium.column.is_some()),
+            (
+                "producto",
+                &detail.product,
+                metrics.detected_columns.product.is_some(),
+            ),
+        ];
+
+        for (label, buckets, required) in dimensions {
+            if !required {
+                continue;
+            }
+
+            let bucket_total: usize = buckets.iter().map(|bucket| bucket.total).sum();
+            if bucket_total != detail.total {
+                errors.push(format!(
+                    "El detalle por {label} de «{}» suma {bucket_total} registros, pero declara {}.",
+                    detail.label, detail.total
+                ));
+            }
+
+            let bucket_conversions: usize = buckets.iter().map(|bucket| bucket.conversions).sum();
+            if bucket_conversions != detail.conversions {
+                errors.push(format!(
+                    "El detalle por {label} de «{}» suma {bucket_conversions} conversiones, pero declara {}.",
+                    detail.label, detail.conversions
+                ));
+            }
+        }
+
+        if let Some(estimated) = &detail.estimated_value {
+            let classified =
+                estimated.valid_count + estimated.empty_count + estimated.invalid_count;
+            if classified != detail.total {
+                errors.push(format!(
+                    "El valor de cotización de «{}» clasificó {classified} registros, pero declara {}.",
+                    detail.label, detail.total
+                ));
+            }
+
+            if metrics.status.column.is_some() {
+                let by_status_classified: usize = detail
+                    .estimated_by_status
+                    .iter()
+                    .map(|group| group.valid_count + group.empty_count + group.invalid_count)
+                    .sum();
+                if by_status_classified != detail.total {
+                    errors.push(format!(
+                        "El valor de cotización por estatus de «{}» clasificó {by_status_classified} registros, pero declara {}.",
+                        detail.label, detail.total
+                    ));
+                }
+
+                let by_status_valid: usize = detail
+                    .estimated_by_status
+                    .iter()
+                    .map(|group| group.valid_count)
+                    .sum();
+                if by_status_valid != estimated.valid_count {
+                    errors.push(format!(
+                        "El valor de cotización por estatus de «{}» suma {by_status_valid} valores válidos, pero declara {}.",
+                        detail.label, estimated.valid_count
+                    ));
+                }
+            }
+
+            if metrics.detected_columns.product.is_some() {
+                let by_product_classified: usize = detail
+                    .estimated_by_product
+                    .iter()
+                    .map(|group| group.valid_count + group.empty_count + group.invalid_count)
+                    .sum();
+                if by_product_classified != detail.total {
+                    errors.push(format!(
+                        "El valor de cotización por producto de «{}» clasificó {by_product_classified} registros, pero declara {}.",
+                        detail.label, detail.total
+                    ));
+                }
+
+                let by_product_valid: usize = detail
+                    .estimated_by_product
+                    .iter()
+                    .map(|group| group.valid_count)
+                    .sum();
+                let by_product_empty: usize = detail
+                    .estimated_by_product
+                    .iter()
+                    .map(|group| group.empty_count)
+                    .sum();
+                let by_product_invalid: usize = detail
+                    .estimated_by_product
+                    .iter()
+                    .map(|group| group.invalid_count)
+                    .sum();
+                if by_product_valid != estimated.valid_count
+                    || by_product_empty != estimated.empty_count
+                    || by_product_invalid != estimated.invalid_count
+                {
+                    errors.push(format!(
+                        "Los valores válidos, vacíos o inválidos por producto de «{}» no coinciden con su total.",
+                        detail.label
+                    ));
+                }
+
+                let by_product_sum: f64 = detail
+                    .estimated_by_product
+                    .iter()
+                    .filter_map(|group| group.sum)
+                    .sum();
+                if let Some(expected) = estimated.sum {
+                    let tolerance = 1e-6 * expected.abs().max(1.0);
+                    if (by_product_sum - expected).abs() > tolerance {
+                        errors.push(format!(
+                            "El valor de cotización por producto de «{}» suma {by_product_sum:.4}, pero declara {expected:.4}.",
+                            detail.label
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(overall) = &metrics.estimated_value {
+        let detail_valid: usize = details
+            .iter()
+            .filter_map(|detail| detail.estimated_value.as_ref())
+            .map(|estimated| estimated.valid_count)
+            .sum();
+        if detail_valid != overall.valid_count {
+            errors.push(format!(
+                "El valor de cotización por responsable suma {detail_valid} valores válidos, pero el total es {}.",
+                overall.valid_count
+            ));
+        }
+
+        let detail_empty: usize = details
+            .iter()
+            .filter_map(|detail| detail.estimated_value.as_ref())
+            .map(|estimated| estimated.empty_count)
+            .sum();
+        let detail_invalid: usize = details
+            .iter()
+            .filter_map(|detail| detail.estimated_value.as_ref())
+            .map(|estimated| estimated.invalid_count)
+            .sum();
+        if detail_empty != overall.empty_count || detail_invalid != overall.invalid_count {
+            errors.push(
+                "Los valores vacíos o inválidos por responsable no coinciden con el total.".into(),
+            );
+        }
+
+        let detail_sum: f64 = details
+            .iter()
+            .filter_map(|detail| detail.estimated_value.as_ref())
+            .filter_map(|estimated| estimated.sum)
+            .sum();
+        if let Some(expected) = overall.sum {
+            let tolerance = 1e-6 * expected.abs().max(1.0);
+            if (detail_sum - expected).abs() > tolerance {
+                errors.push(format!(
+                    "El valor de cotización por responsable suma {detail_sum:.4}, pero el total es {expected:.4}."
+                ));
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ColumnRef {
     index: usize,
@@ -483,7 +780,7 @@ fn detect_columns(headers: &[String], warnings: &mut Vec<String>) -> ColumnMappi
 
     if status.is_none() {
         warnings.push(
-            "No se encontró la columna «estatus»; no se generó el desglose por estatus ni la conversión."
+            "No se encontró la columna «estatus»; no se generó el desglose por estatus ni la tasa de venta."
                 .into(),
         );
     }
@@ -512,7 +809,8 @@ fn detect_columns(headers: &[String], warnings: &mut Vec<String>) -> ColumnMappi
     }
     if estimated_value.is_none() {
         warnings.push(
-            "No se encontró la columna «valor_estimado»; no se calculó el valor estimado.".into(),
+            "No se encontró la columna «valor_estimado»; no se calculó el valor de cotización."
+                .into(),
         );
     }
 
@@ -780,6 +1078,16 @@ struct ResponsibleGroup {
     conversions: usize,
     status_counts: HashMap<String, usize>,
     priority_counts: HashMap<String, usize>,
+    source_counts: HashMap<String, usize>,
+    medium_counts: HashMap<String, usize>,
+    product_counts: HashMap<String, usize>,
+    source_conversions: HashMap<String, usize>,
+    medium_conversions: HashMap<String, usize>,
+    priority_conversions: HashMap<String, usize>,
+    product_conversions: HashMap<String, usize>,
+    estimated_value: EstimatedValueAccumulator,
+    estimated_by_status: HashMap<String, EstimatedValueAccumulator>,
+    estimated_by_product: HashMap<String, EstimatedValueAccumulator>,
 }
 
 impl ResponsibleGroup {
@@ -793,9 +1101,36 @@ impl ResponsibleGroup {
 
 #[derive(Debug, Default)]
 struct ProductGroup {
+    key: String,
     label: String,
     total: usize,
     conversions: usize,
+    estimated_value: EstimatedValueAccumulator,
+}
+
+/// Product columns needed by the responsible details. Colors are assigned by
+/// sorted position so the same CSV produces the same workbook every time.
+#[derive(Debug, Clone)]
+struct ProductTemplate {
+    key: String,
+    label: String,
+    color_hex: String,
+}
+
+const PRODUCT_COLORS: &[&str] = &[
+    "#0F766E", "#7C3AED", "#DB2777", "#EA580C", "#2563EB", "#65A30D", "#0891B2", "#9333EA",
+    "#DC2626", "#475569",
+];
+
+struct ResponsibleTemplates<'a> {
+    status: &'a [CategoryCount],
+    priority: &'a [CategoryCount],
+    source: &'a [CategoryCount],
+    medium: &'a [CategoryCount],
+    product: &'a [ProductTemplate],
+    estimated_column: Option<&'a str>,
+    has_status: bool,
+    has_product: bool,
 }
 
 #[derive(Debug, Default)]
@@ -825,8 +1160,9 @@ impl EstimatedValueAccumulator {
 }
 
 impl ProductGroup {
-    fn new(label: String) -> Self {
+    fn new(key: String, label: String) -> Self {
         Self {
+            key,
             label,
             ..Self::default()
         }
@@ -890,6 +1226,17 @@ impl MetricsEngine {
                 .as_ref()
                 .is_some_and(|observed| observed.is_conversion);
 
+            let product_value = mapping.product.as_ref().map(|column| {
+                let raw = cell(row, column.index);
+                let key = normalize_key(raw);
+                let label = if key.is_empty() {
+                    "Sin producto".to_string()
+                } else {
+                    normalize_display(raw)
+                };
+                (key, label)
+            });
+
             if let Some(column) = &mapping.responsible {
                 let raw = cell(row, column.index);
                 let key = normalize_key(raw);
@@ -903,9 +1250,7 @@ impl MetricsEngine {
                     .entry(key)
                     .or_insert_with(|| ResponsibleGroup::new(label));
                 group.total += 1;
-                if is_conversion {
-                    group.conversions += 1;
-                }
+
                 if let Some(observed) = &status_observed {
                     *group.status_counts.entry(observed.key.clone()).or_insert(0) += 1;
                 }
@@ -915,23 +1260,74 @@ impl MetricsEngine {
                         .entry(observed.key.clone())
                         .or_insert(0) += 1;
                 }
+                if let Some(observed) = &source_observed {
+                    *group.source_counts.entry(observed.key.clone()).or_insert(0) += 1;
+                }
+                if let Some(observed) = &medium_observed {
+                    *group.medium_counts.entry(observed.key.clone()).or_insert(0) += 1;
+                }
+                if let Some((product_key, _)) = &product_value {
+                    *group.product_counts.entry(product_key.clone()).or_insert(0) += 1;
+                }
+
+                if let Some(column) = &mapping.estimated_value {
+                    let raw = cell(row, column.index);
+                    group.estimated_value.classify(raw);
+                    if let Some(observed) = &status_observed {
+                        group
+                            .estimated_by_status
+                            .entry(observed.key.clone())
+                            .or_default()
+                            .classify(raw);
+                    }
+                    if let Some((product_key, _)) = &product_value {
+                        group
+                            .estimated_by_product
+                            .entry(product_key.clone())
+                            .or_default()
+                            .classify(raw);
+                    }
+                }
+
+                if is_conversion {
+                    group.conversions += 1;
+                    if let Some(observed) = &source_observed {
+                        *group
+                            .source_conversions
+                            .entry(observed.key.clone())
+                            .or_insert(0) += 1;
+                    }
+                    if let Some(observed) = &medium_observed {
+                        *group
+                            .medium_conversions
+                            .entry(observed.key.clone())
+                            .or_insert(0) += 1;
+                    }
+                    if let Some(observed) = &priority_observed {
+                        *group
+                            .priority_conversions
+                            .entry(observed.key.clone())
+                            .or_insert(0) += 1;
+                    }
+                    if let Some((product_key, _)) = &product_value {
+                        *group
+                            .product_conversions
+                            .entry(product_key.clone())
+                            .or_insert(0) += 1;
+                    }
+                }
             }
 
-            if let Some(column) = &mapping.product {
-                let raw = cell(row, column.index);
-                let key = normalize_key(raw);
-                let label = if key.is_empty() {
-                    "Sin producto".to_string()
-                } else {
-                    normalize_display(raw)
-                };
-
+            if let Some((key, label)) = product_value {
                 let group = product_groups
-                    .entry(key)
-                    .or_insert_with(|| ProductGroup::new(label));
+                    .entry(key.clone())
+                    .or_insert_with(|| ProductGroup::new(key, label));
                 group.total += 1;
                 if is_conversion {
                     group.conversions += 1;
+                }
+                if let Some(column) = &mapping.estimated_value {
+                    group.estimated_value.classify(cell(row, column.index));
                 }
             }
 
@@ -984,7 +1380,7 @@ impl MetricsEngine {
                 .any(|bucket| bucket.is_conversion)
         {
             warnings.push(
-                "Ninguna categoría de estatus está marcada como conversión; la tasa será 0 %."
+                "Ninguna categoría de estatus está marcada como venta; la tasa de venta será 0 %."
                     .into(),
             );
         }
@@ -998,6 +1394,8 @@ impl MetricsEngine {
         let source_available = mapping.source.is_some();
         let medium_available = mapping.medium.is_some();
         let priority_available = mapping.priority.is_some();
+
+        let product_template = build_product_template(&product_groups);
 
         let records_by_responsible = if responsible_available {
             Some(build_records_by_responsible(&responsible_groups))
@@ -1056,6 +1454,26 @@ impl MetricsEngine {
         } else {
             None
         };
+        let responsible_details = if responsible_available {
+            Some(build_responsible_details(
+                &responsible_groups,
+                &ResponsibleTemplates {
+                    status: &status_breakdown.buckets,
+                    priority: &priority_breakdown.buckets,
+                    source: &source_breakdown.buckets,
+                    medium: &medium_breakdown.buckets,
+                    product: &product_template,
+                    estimated_column: mapping
+                        .estimated_value
+                        .as_ref()
+                        .map(|column| column.header.as_str()),
+                    has_status: status_available,
+                    has_product: product_available,
+                },
+            ))
+        } else {
+            None
+        };
 
         let estimated_value = mapping
             .estimated_value
@@ -1091,6 +1509,35 @@ impl MetricsEngine {
             None
         };
 
+        let estimated_value_by_product = if product_available && estimated_value.is_some() {
+            Some(
+                product_template
+                    .iter()
+                    .filter_map(|product| {
+                        let accumulator = &product_groups.get(&product.key)?.estimated_value;
+                        if accumulator.total() == 0 {
+                            return None;
+                        }
+                        Some(EstimatedValueByProduct {
+                            key: product.key.clone(),
+                            label: product.label.clone(),
+                            color_hex: product.color_hex.clone(),
+                            sum: if accumulator.valid_count > 0 {
+                                Some(accumulator.sum)
+                            } else {
+                                None
+                            },
+                            valid_count: accumulator.valid_count,
+                            empty_count: accumulator.empty_count,
+                            invalid_count: accumulator.invalid_count,
+                        })
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
         let metrics = ReportMetrics {
             total_records,
             conversion_records,
@@ -1108,8 +1555,10 @@ impl MetricsEngine {
             conversions_by_priority,
             status_by_responsible,
             priority_by_responsible,
+            responsible_details,
             estimated_value,
             estimated_value_by_status,
+            estimated_value_by_product,
             warnings,
         };
 
@@ -1164,15 +1613,8 @@ fn build_responsible_counts(groups: &HashMap<String, ResponsibleGroup>) -> Vec<G
     values
 }
 
-fn build_product_counts(groups: &HashMap<String, ProductGroup>) -> Vec<GroupCount> {
-    let mut values: Vec<GroupCount> = groups
-        .values()
-        .map(|group| GroupCount {
-            label: group.label.clone(),
-            total: group.total,
-            conversions: group.conversions,
-        })
-        .collect();
+fn sorted_product_groups(groups: &HashMap<String, ProductGroup>) -> Vec<&ProductGroup> {
+    let mut values: Vec<&ProductGroup> = groups.values().collect();
 
     values.sort_by(|left, right| {
         right
@@ -1183,6 +1625,216 @@ fn build_product_counts(groups: &HashMap<String, ProductGroup>) -> Vec<GroupCoun
     });
 
     values
+}
+
+fn build_product_counts(groups: &HashMap<String, ProductGroup>) -> Vec<GroupCount> {
+    sorted_product_groups(groups)
+        .into_iter()
+        .map(|group| GroupCount {
+            label: group.label.clone(),
+            total: group.total,
+            conversions: group.conversions,
+        })
+        .collect()
+}
+
+fn build_product_template(groups: &HashMap<String, ProductGroup>) -> Vec<ProductTemplate> {
+    sorted_product_groups(groups)
+        .into_iter()
+        .enumerate()
+        .map(|(index, group)| ProductTemplate {
+            key: group.key.clone(),
+            label: group.label.clone(),
+            color_hex: PRODUCT_COLORS[index % PRODUCT_COLORS.len()].to_string(),
+        })
+        .collect()
+}
+
+fn responsible_bucket(
+    template: &CategoryCount,
+    counts: &HashMap<String, usize>,
+    conversions: &HashMap<String, usize>,
+) -> ResponsibleBucketCount {
+    ResponsibleBucketCount {
+        key: template.key.clone(),
+        label: template.label.clone(),
+        color_hex: template.color_hex.clone(),
+        total: counts.get(&template.key).copied().unwrap_or(0),
+        conversions: conversions.get(&template.key).copied().unwrap_or(0),
+    }
+}
+
+fn estimated_value_from_accumulator(
+    column: &str,
+    accumulator: &EstimatedValueAccumulator,
+) -> EstimatedValueMetrics {
+    EstimatedValueMetrics {
+        column: column.to_string(),
+        valid_count: accumulator.valid_count,
+        empty_count: accumulator.empty_count,
+        invalid_count: accumulator.invalid_count,
+        sum: if accumulator.valid_count > 0 {
+            Some(accumulator.sum)
+        } else {
+            None
+        },
+        average: if accumulator.valid_count > 0 {
+            Some(accumulator.sum / accumulator.valid_count as f64)
+        } else {
+            None
+        },
+        invalid_samples: Vec::new(),
+    }
+}
+
+fn build_responsible_details(
+    groups: &HashMap<String, ResponsibleGroup>,
+    templates: &ResponsibleTemplates<'_>,
+) -> Vec<ResponsibleDetail> {
+    let mut details: Vec<ResponsibleDetail> = groups
+        .values()
+        .map(|group| {
+            let status: Vec<ResponsibleBucketCount> = templates
+                .status
+                .iter()
+                .map(|bucket| {
+                    let total = group.status_counts.get(&bucket.key).copied().unwrap_or(0);
+                    ResponsibleBucketCount {
+                        key: bucket.key.clone(),
+                        label: bucket.label.clone(),
+                        color_hex: bucket.color_hex.clone(),
+                        total,
+                        conversions: if bucket.is_conversion { total } else { 0 },
+                    }
+                })
+                .collect();
+
+            let priority: Vec<ResponsibleBucketCount> = templates
+                .priority
+                .iter()
+                .map(|bucket| {
+                    responsible_bucket(bucket, &group.priority_counts, &group.priority_conversions)
+                })
+                .collect();
+
+            let source: Vec<ResponsibleBucketCount> = templates
+                .source
+                .iter()
+                .map(|bucket| {
+                    responsible_bucket(bucket, &group.source_counts, &group.source_conversions)
+                })
+                .collect();
+
+            let medium: Vec<ResponsibleBucketCount> = templates
+                .medium
+                .iter()
+                .map(|bucket| {
+                    responsible_bucket(bucket, &group.medium_counts, &group.medium_conversions)
+                })
+                .collect();
+
+            let product: Vec<ResponsibleBucketCount> = templates
+                .product
+                .iter()
+                .map(|product| ResponsibleBucketCount {
+                    key: product.key.clone(),
+                    label: product.label.clone(),
+                    color_hex: product.color_hex.clone(),
+                    total: group.product_counts.get(&product.key).copied().unwrap_or(0),
+                    conversions: group
+                        .product_conversions
+                        .get(&product.key)
+                        .copied()
+                        .unwrap_or(0),
+                })
+                .collect();
+
+            let estimated_value = templates
+                .estimated_column
+                .map(|column| estimated_value_from_accumulator(column, &group.estimated_value));
+
+            let estimated_by_status =
+                if templates.has_status && templates.estimated_column.is_some() {
+                    templates
+                        .status
+                        .iter()
+                        .filter_map(|bucket| {
+                            let accumulator = group.estimated_by_status.get(&bucket.key)?;
+                            if accumulator.total() == 0 {
+                                return None;
+                            }
+                            Some(EstimatedValueByStatus {
+                                label: bucket.label.clone(),
+                                color_hex: bucket.color_hex.clone(),
+                                sum: if accumulator.valid_count > 0 {
+                                    Some(accumulator.sum)
+                                } else {
+                                    None
+                                },
+                                valid_count: accumulator.valid_count,
+                                empty_count: accumulator.empty_count,
+                                invalid_count: accumulator.invalid_count,
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+            let estimated_by_product =
+                if templates.has_product && templates.estimated_column.is_some() {
+                    templates
+                        .product
+                        .iter()
+                        .filter_map(|product| {
+                            let accumulator = group.estimated_by_product.get(&product.key)?;
+                            if accumulator.total() == 0 {
+                                return None;
+                            }
+                            Some(EstimatedValueByProduct {
+                                key: product.key.clone(),
+                                label: product.label.clone(),
+                                color_hex: product.color_hex.clone(),
+                                sum: if accumulator.valid_count > 0 {
+                                    Some(accumulator.sum)
+                                } else {
+                                    None
+                                },
+                                valid_count: accumulator.valid_count,
+                                empty_count: accumulator.empty_count,
+                                invalid_count: accumulator.invalid_count,
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+            ResponsibleDetail {
+                label: group.label.clone(),
+                total: group.total,
+                conversions: group.conversions,
+                status,
+                priority,
+                source,
+                medium,
+                product,
+                estimated_value,
+                estimated_by_status,
+                estimated_by_product,
+            }
+        })
+        .collect();
+
+    details.sort_by(|left, right| {
+        right
+            .total
+            .cmp(&left.total)
+            .then_with(|| right.conversions.cmp(&left.conversions))
+            .then_with(|| left.label.cmp(&right.label))
+    });
+
+    details
 }
 
 fn build_dimension_conversion_counts(
@@ -2117,6 +2769,152 @@ mod tests {
     }
 
     #[test]
+    fn test_responsible_details_reconcile_every_dimension() {
+        let metrics = analyze(vec![
+            row(
+                "compra", "alta", "whatsapp", "campana", "Ana", "Plan A", "100",
+            ),
+            row(
+                "nuevo", "media", "facebook", "referido", "Ana", "Plan B", "200",
+            ),
+            row("compra", "nula", "web", "referido", "Luis", "Plan B", "300"),
+            row("", "", "sitio nuevo", "", "Luis", "", "no numérico"),
+        ]);
+
+        let details = metrics
+            .responsible_details
+            .as_ref()
+            .expect("responsible details");
+        assert_eq!(details.len(), 2);
+
+        let ana = details
+            .iter()
+            .find(|detail| detail.label == "Ana")
+            .expect("Ana detail");
+        assert_eq!(ana.total, 2);
+        assert_eq!(ana.conversions, 1);
+        assert_eq!(
+            ana.status
+                .iter()
+                .find(|bucket| bucket.label == "Compra")
+                .expect("Compra bucket")
+                .total,
+            1
+        );
+        assert_eq!(
+            ana.priority
+                .iter()
+                .find(|bucket| bucket.label == "Alta")
+                .expect("Alta bucket")
+                .total,
+            1
+        );
+        assert_eq!(
+            ana.product
+                .iter()
+                .find(|bucket| bucket.label == "Plan A")
+                .expect("Plan A bucket")
+                .total,
+            1
+        );
+        assert_eq!(
+            ana.source
+                .iter()
+                .find(|bucket| bucket.label == "WhatsApp")
+                .expect("WhatsApp bucket")
+                .total,
+            1
+        );
+        let estimated = ana.estimated_value.as_ref().expect("Ana estimated value");
+        assert_eq!(estimated.valid_count, 2);
+        assert_eq!(estimated.sum, Some(300.0));
+
+        let luis = details
+            .iter()
+            .find(|detail| detail.label == "Luis")
+            .expect("Luis detail");
+        assert_eq!(luis.total, 2);
+        assert_eq!(luis.conversions, 1);
+        assert_eq!(
+            luis.status
+                .iter()
+                .find(|bucket| bucket.label == "Sin estatus")
+                .expect("Sin estatus bucket")
+                .total,
+            1
+        );
+        assert_eq!(
+            luis.source
+                .iter()
+                .find(|bucket| bucket.label == "Sin catalogar")
+                .expect("uncatalogued bucket")
+                .total,
+            2
+        );
+        let luis_estimated = luis.estimated_value.as_ref().expect("Luis estimated value");
+        assert_eq!(luis_estimated.valid_count, 1);
+        assert_eq!(luis_estimated.invalid_count, 1);
+
+        for detail in details {
+            assert_eq!(
+                detail
+                    .status
+                    .iter()
+                    .map(|bucket| bucket.total)
+                    .sum::<usize>(),
+                detail.total
+            );
+            assert_eq!(
+                detail
+                    .priority
+                    .iter()
+                    .map(|bucket| bucket.total)
+                    .sum::<usize>(),
+                detail.total
+            );
+            assert_eq!(
+                detail
+                    .source
+                    .iter()
+                    .map(|bucket| bucket.total)
+                    .sum::<usize>(),
+                detail.total
+            );
+            assert_eq!(
+                detail
+                    .product
+                    .iter()
+                    .map(|bucket| bucket.total)
+                    .sum::<usize>(),
+                detail.total
+            );
+        }
+
+        assert_eq!(
+            details.iter().map(|detail| detail.total).sum::<usize>(),
+            metrics.total_records
+        );
+        assert_eq!(
+            details
+                .iter()
+                .map(|detail| detail.conversions)
+                .sum::<usize>(),
+            metrics.conversion_records
+        );
+    }
+
+    #[test]
+    fn test_responsible_details_omitted_without_responsible_column() {
+        let headers = vec!["estatus".to_string(), "producto".to_string()];
+        let rows = vec![vec!["compra".to_string(), "Plan A".to_string()]];
+        let metrics =
+            MetricsEngine::analyze(&headers, &rows, &default_categories()).expect("metrics");
+
+        assert_eq!(metrics.responsible_details, None);
+        assert_eq!(metrics.records_by_responsible, None);
+    }
+
+    #[test]
     fn test_estimated_value_by_status_reconciles_and_skips_empty_statuses() {
         let metrics = analyze(vec![
             row(
@@ -2170,6 +2968,60 @@ mod tests {
                 .iter()
                 .all(|group| group.label != "Sin estatus" && group.label != "Sin catalogar")
         );
+    }
+
+    #[test]
+    fn test_estimated_value_by_product_includes_missing_product_and_reconciles() {
+        let metrics = analyze(vec![
+            row(
+                "compra", "alta", "whatsapp", "campana", "Ana", "Plan A", "100",
+            ),
+            row("nuevo", "alta", "whatsapp", "campana", "Luis", "", "250"),
+            row(
+                "nuevo", "alta", "whatsapp", "campana", "Luis", "Plan B", "N/A",
+            ),
+            row("nuevo", "alta", "whatsapp", "campana", "Luis", "Plan B", ""),
+        ]);
+
+        let groups = metrics
+            .estimated_value_by_product
+            .as_ref()
+            .expect("estimated value by product");
+        let plan_a = groups
+            .iter()
+            .find(|group| group.label == "Plan A")
+            .expect("Plan A group");
+        assert_eq!(plan_a.valid_count, 1);
+        assert_eq!(plan_a.sum, Some(100.0));
+
+        let missing = groups
+            .iter()
+            .find(|group| group.label == "Sin producto")
+            .expect("missing product group");
+        assert_eq!(missing.valid_count, 1);
+        assert_eq!(missing.sum, Some(250.0));
+
+        let plan_b = groups
+            .iter()
+            .find(|group| group.label == "Plan B")
+            .expect("Plan B group");
+        assert_eq!(plan_b.valid_count, 0);
+        assert_eq!(plan_b.empty_count, 1);
+        assert_eq!(plan_b.invalid_count, 1);
+        assert_eq!(plan_b.sum, None);
+
+        let classified: usize = groups
+            .iter()
+            .map(|group| group.valid_count + group.empty_count + group.invalid_count)
+            .sum();
+        assert_eq!(classified, metrics.total_records);
+        let product_sum: f64 = groups.iter().filter_map(|group| group.sum).sum();
+        let expected = metrics
+            .estimated_value
+            .as_ref()
+            .and_then(|value| value.sum)
+            .expect("overall sum");
+        assert!((product_sum - expected).abs() < 1e-9);
     }
 
     #[test]
