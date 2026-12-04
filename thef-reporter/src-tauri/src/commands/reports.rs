@@ -735,13 +735,27 @@ D,contactado,Pedro,Plan C\n";
         let header = find_label_row(&commercial, "Responsable", 0).expect("responsible header");
         assert_eq!(
             cell_string(&commercial, header, 3).as_deref(),
+            Some("Tasa de venta")
+        );
+        assert_eq!(
+            cell_string(&commercial, header, 4).as_deref(),
             Some("% del total")
         );
 
         let ana = find_label_row(&commercial, "Ana", 0).expect("Ana row");
-        assert!((cell_number(&commercial, ana, 3).expect("Ana share") - 0.5).abs() < 1e-9);
+        assert_eq!(cell_number(&commercial, ana, 3), Some(1.0));
+        assert!((cell_number(&commercial, ana, 4).expect("Ana share") - 0.5).abs() < 1e-9);
         let luis = find_label_row(&commercial, "Luis", 0).expect("Luis row");
-        assert!((cell_number(&commercial, luis, 3).expect("Luis share") - 0.25).abs() < 1e-9);
+        assert_eq!(cell_number(&commercial, luis, 3), Some(0.0));
+        assert!((cell_number(&commercial, luis, 4).expect("Luis share") - 0.25).abs() < 1e-9);
+
+        let responsible_total = (header..commercial.height())
+            .find(|row| cell_string(&commercial, *row, 0).as_deref() == Some("Total"))
+            .expect("responsible total");
+        assert!(
+            (cell_number(&commercial, responsible_total, 3).expect("total rate") - 0.5).abs()
+                < 1e-9
+        );
 
         let product_section =
             find_label_row(&commercial, "Ventas por producto", 0).expect("product section");
@@ -869,7 +883,6 @@ D,contactado,Pedro,Plan C\n";
             "Sin catalogar",
             "Valor de cotización reconocido",
             "Lead sin valor de cotización",
-            "Valor no reconocido",
             "Valor de cotización por producto",
         ] {
             assert!(
@@ -1073,6 +1086,44 @@ D,contactado,Pedro,Plan C\n";
         assert_eq!(cell_string(&raw, 1, 1).as_deref(), Some("00123"));
         assert_eq!(cell_string(&raw, 1, 2).as_deref(), Some("2026-12-01"));
         assert!(matches!(raw.get((1, 2)), Some(Data::String(_))));
+    }
+
+    #[test]
+    fn test_export_report_labels_blank_products_in_raw_and_metrics() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let result = export_with(
+            &temp,
+            "nombre,estatus,producto,valor_estimado\nAna,compra,,100\nLuis,nuevo,  ,\n",
+            "producto_asignado",
+            false,
+        )
+        .expect("export report");
+
+        let mut workbook = open_workbook_auto(&result.file_path).expect("open workbook");
+        let raw = workbook.worksheet_range("Datos RAW").expect("raw sheet");
+        assert_eq!(
+            cell_string(&raw, 1, 2).as_deref(),
+            Some("Sin producto asignado")
+        );
+        assert_eq!(
+            cell_string(&raw, 2, 2).as_deref(),
+            Some("Sin producto asignado")
+        );
+
+        let summary = workbook.worksheet_range("Resumen").expect("summary sheet");
+        let product_section = find_label_row(&summary, "Valor de cotización por producto", 0)
+            .expect("product section");
+        let missing = (product_section..summary.height())
+            .find(|row| cell_string(&summary, *row, 0).as_deref() == Some("Sin producto asignado"))
+            .expect("missing product row");
+        assert_eq!(cell_number(&summary, missing, 1), Some(100.0));
+        assert_eq!(cell_number(&summary, missing, 2), Some(1.0));
+        assert_eq!(cell_number(&summary, missing, 3), Some(1.0));
+
+        let commercial = workbook
+            .worksheet_range("Análisis comercial")
+            .expect("commercial sheet");
+        assert!(find_label_row(&commercial, "Sin producto asignado", 0).is_some());
     }
 
     #[test]
@@ -1306,7 +1357,7 @@ D,contactado,Pedro,Plan C\n";
     }
 
     #[test]
-    fn test_export_report_explains_valid_empty_and_invalid_values() {
+    fn test_export_report_explains_valid_and_empty_values() {
         let temp = tempfile::tempdir().expect("temp dir");
         let result = export_with(
             &temp,
@@ -1321,8 +1372,7 @@ D,contactado,Pedro,Plan C\n";
         for text in [
             "Cómo interpretar los valores",
             "Valor de cotización reconocido: número interpretable que se incluye en la suma y el promedio.",
-            "Lead sin valor de cotización: celda sin contenido que se cuenta aparte y no se interpreta como cero.",
-            "Valor no reconocido: contenido que no se pudo interpretar como número y se excluye de la suma y del promedio.",
+            "Lead sin valor de cotización: celda vacía o contenido no numérico; se cuenta en «Sin valor de cotización» y su aporte a la suma es 0.00.",
         ] {
             assert!(
                 (0..summary.height())
@@ -1330,9 +1380,30 @@ D,contactado,Pedro,Plan C\n";
                 "missing value explanation: {text}"
             );
         }
-        assert!((0..summary.height()).any(|row| {
-            cell_string(&summary, row, 0).is_some_and(|text| text.contains("«pendiente»"))
+        assert!((0..summary.height()).all(|row| {
+            cell_string(&summary, row, 0).is_none_or(|text| {
+                !text.contains("Valor no reconocido") && !text.contains("«pendiente»")
+            })
         }));
+
+        let sum_row = find_label_row(&summary, "Valor estimado (suma de leads)", 0)
+            .expect("estimated sum row");
+        assert_eq!(cell_number(&summary, sum_row, 1), Some(100.0));
+        assert_eq!(cell_number(&summary, sum_row, 2), Some(1.0));
+        let average_row = find_label_row(&summary, "Promedio de valor estimado por cada lead", 0)
+            .expect("estimated average row");
+        assert_eq!(cell_number(&summary, average_row, 1), Some(100.0));
+        let empty_row = find_label_row(&summary, "Leads sin valor de cotización", 0)
+            .expect("empty estimated row");
+        assert_eq!(cell_number(&summary, empty_row, 2), Some(2.0));
+        assert!(
+            find_label_row(&summary, "Promedio de valor por lead", 0).is_none(),
+            "old average label must be gone"
+        );
+        assert!(
+            find_label_row(&summary, "Suma de valores de los leads", 0).is_none(),
+            "old sum label must be gone"
+        );
 
         let guide = workbook
             .worksheet_range("Guía de lectura")
@@ -1340,13 +1411,13 @@ D,contactado,Pedro,Plan C\n";
         for label in [
             "Valor de cotización reconocido",
             "Lead sin valor de cotización",
-            "Valor no reconocido",
         ] {
             assert!(
                 find_label_row(&guide, label, 0).is_some(),
                 "missing guide row: {label}"
             );
         }
+        assert!(find_label_row(&guide, "Valor no reconocido", 0).is_none());
     }
 
     #[test]
@@ -1437,16 +1508,38 @@ D,contactado,Pedro,Plan C\n";
         assert!(text.contains("Medio"));
         assert!(text.contains("Valor de cotización por estatus"));
         assert!(text.contains("Valor de cotización por producto"));
+        assert!(text.contains("Valor estimado (suma de leads)"));
+        assert!(text.contains("Promedio de valor estimado por cada lead"));
         assert!(text.contains("Cómo interpretar los valores"));
         assert!(text.contains("Glosario de indicadores"));
         assert!(text.contains("Valor de cotización reconocido"));
         assert!(text.contains("Lead sin valor de cotización"));
-        assert!(text.contains("Valor no reconocido"));
+        assert!(!text.contains("Valor no reconocido"));
         assert!(text.contains("Página 1 de"));
         assert!(text.contains("Generado localmente"));
         assert!(!text.contains("juan@example.com"));
         assert!(!text.contains("00123"));
         assert!(!text.contains("Datos RAW"));
+    }
+
+    #[test]
+    fn test_export_report_pdf_labels_blank_products_and_agent_rates() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let result = export_with_format(
+            &temp,
+            "nombre,estatus,producto,valor_estimado,responsable\nAna,compra,,100,Ana\nLuis,nuevo,  ,,Luis\n",
+            "producto_pdf",
+            ReportFormat::Pdf,
+        )
+        .expect("export pdf");
+
+        let text = pdf_text(&result.file_path);
+        assert!(text.contains("Sin producto asignado"));
+        assert!(text.contains("Tasa de venta"));
+        assert!(text.contains("Leads: 1 · Ventas realizadas: 1 · Tasa de venta: 100.0%"));
+        assert!(text.contains("Leads: 1 · Ventas realizadas: 0 · Tasa de venta: 0.0%"));
+        assert!(!text.contains("Valor no reconocido"));
+        assert!(!text.contains("No reconocido"));
     }
 
     #[test]
@@ -1756,7 +1849,6 @@ D,contactado,Pedro,Plan C\n";
         let estimated = result.metrics.estimated_value.expect("estimated value");
         assert_eq!(estimated.valid_count, 2);
         assert_eq!(estimated.empty_count, 1);
-        assert_eq!(estimated.invalid_count, 0);
     }
 
     #[test]

@@ -6,8 +6,7 @@ use crate::domain::report::{
 };
 use crate::domain::report_data::ReportData;
 use crate::domain::report_guide::{
-    EMPTY_VALUE_NOTE, INVALID_VALUE_NOTE, ReportGuideFormat, VALID_VALUE_NOTE, build_report_guide,
-    quoted_samples,
+    EMPTY_VALUE_NOTE, ReportGuideFormat, VALID_VALUE_NOTE, build_report_guide,
 };
 use printpdf::{
     BuiltinFont, Color, LinePoint, Mm, Op, PaintMode, PdfDocument, PdfFontHandle, PdfPage,
@@ -973,7 +972,7 @@ impl<'a> PdfReportBuilder<'a> {
 
             if let Some(estimated) = &detail.estimated_value {
                 let estimated_text = format!(
-                    "Valor de cotización: {} · Promedio: {} · Con valor: {} · Sin valor: {} · No reconocidos: {}",
+                    "Valor de cotización: {} · Promedio: {} · Con valor: {} · Sin valor: {}",
                     estimated
                         .sum
                         .map(format_decimal)
@@ -983,8 +982,7 @@ impl<'a> PdfReportBuilder<'a> {
                         .map(format_decimal)
                         .unwrap_or_else(|| "Sin datos".to_string()),
                     format_integer(estimated.valid_count),
-                    format_integer(estimated.empty_count),
-                    format_integer(estimated.invalid_count)
+                    format_integer(estimated.empty_count)
                 );
                 self.write_wrapped(MARGIN, CONTENT_WIDTH, &estimated_text, 8.0, INK, 4.2);
             }
@@ -1163,14 +1161,13 @@ impl<'a> PdfReportBuilder<'a> {
                 MARGIN,
                 CONTENT_WIDTH,
                 &format!(
-                    "Sin desglose por estatus. Suma: {} · Con valor: {} · Sin valor: {} · No reconocidos: {}.",
+                    "Sin desglose por estatus. Suma: {} · Con valor: {} · Sin valor: {}.",
                     estimated
                         .sum
                         .map(format_decimal)
                         .unwrap_or_else(|| "Sin datos".to_string()),
                     format_integer(estimated.valid_count),
-                    format_integer(estimated.empty_count),
-                    format_integer(estimated.invalid_count)
+                    format_integer(estimated.empty_count)
                 ),
                 7.5,
                 MUTED,
@@ -1188,7 +1185,6 @@ impl<'a> PdfReportBuilder<'a> {
                     format_decimal(group.sum.unwrap_or(0.0)),
                     format_integer(group.valid_count),
                     format_integer(group.empty_count),
-                    format_integer(group.invalid_count),
                 ]
             })
             .collect();
@@ -1215,22 +1211,14 @@ impl<'a> PdfReportBuilder<'a> {
                     .map(|group| group.empty_count)
                     .sum(),
             ),
-            format_integer(
-                detail
-                    .estimated_by_status
-                    .iter()
-                    .map(|group| group.invalid_count)
-                    .sum(),
-            ),
         ];
 
         self.write_table(
             &[
-                ("Estatus", 64.0, false),
+                ("Estatus", 84.0, false),
                 ("Suma", 40.0, true),
                 ("Con valor", 24.0, true),
                 ("Sin valor", 23.0, true),
-                ("No reconocido", 23.0, true),
             ],
             &rows,
             Some(&total_row),
@@ -1334,7 +1322,7 @@ impl<'a> PdfReportBuilder<'a> {
         );
 
         let summary = format!(
-            "Suma de valores de los leads: {} · Promedio por lead: {} · Con valor: {} · Sin valor: {} · No reconocidos: {}",
+            "Valor estimado (suma de leads): {} · Promedio de valor estimado por cada lead: {} · Con valor: {} · Sin valor: {}",
             estimated
                 .sum
                 .map(format_decimal)
@@ -1344,8 +1332,7 @@ impl<'a> PdfReportBuilder<'a> {
                 .map(format_decimal)
                 .unwrap_or_else(|| "Sin datos".to_string()),
             format_integer(estimated.valid_count),
-            format_integer(estimated.empty_count),
-            format_integer(estimated.invalid_count)
+            format_integer(estimated.empty_count)
         );
         self.write_wrapped(MARGIN, CONTENT_WIDTH, &summary, 8.0, INK, 4.2);
         self.y -= 2.0;
@@ -1360,21 +1347,8 @@ impl<'a> PdfReportBuilder<'a> {
             INK,
         );
         self.y -= 6.2;
-        for note in [VALID_VALUE_NOTE, EMPTY_VALUE_NOTE, INVALID_VALUE_NOTE] {
+        for note in [VALID_VALUE_NOTE, EMPTY_VALUE_NOTE] {
             self.write_wrapped(MARGIN, CONTENT_WIDTH, note, 7.5, MUTED, 3.8);
-        }
-        if !estimated.invalid_samples.is_empty() {
-            self.write_wrapped(
-                MARGIN,
-                CONTENT_WIDTH,
-                &format!(
-                    "Ejemplos de valores no reconocidos detectados en el archivo: {}.",
-                    quoted_samples(&estimated.invalid_samples)
-                ),
-                7.5,
-                WARNING,
-                3.8,
-            );
         }
         self.y -= 3.0;
 
@@ -1443,7 +1417,6 @@ impl<'a> PdfReportBuilder<'a> {
                     format_decimal(group.sum.unwrap_or(0.0)),
                     format_integer(group.valid_count),
                     format_integer(group.empty_count),
-                    format_integer(group.invalid_count),
                 ]
             })
             .collect();
@@ -1463,21 +1436,14 @@ impl<'a> PdfReportBuilder<'a> {
                     .map(|group| group.empty_count)
                     .sum::<usize>(),
             ),
-            format_integer(
-                by_status
-                    .iter()
-                    .map(|group| group.invalid_count)
-                    .sum::<usize>(),
-            ),
         ];
 
         self.write_table(
             &[
-                ("Estatus", 64.0, false),
+                ("Estatus", 84.0, false),
                 ("Suma", 40.0, true),
                 ("Con valor", 24.0, true),
                 ("Sin valor", 23.0, true),
-                ("No reconocido", 23.0, true),
             ],
             &rows,
             Some(&total_row),
@@ -1486,7 +1452,7 @@ impl<'a> PdfReportBuilder<'a> {
         self.write_wrapped(
             MARGIN,
             CONTENT_WIDTH,
-            "Si un estatus no tiene valores reconocidos se muestra 0.00 en la suma. La suma y el promedio usan solo valores reconocidos del CSV.",
+            "Si un estatus no tiene valores numéricos se muestra 0.00 en la suma. Las celdas vacías o no numéricas se cuentan como sin valor y aportan 0.00; el promedio usa solo valores numéricos.",
             7.5,
             MUTED,
             3.8,
@@ -1560,7 +1526,6 @@ impl<'a> PdfReportBuilder<'a> {
                     format_decimal(group.sum.unwrap_or(0.0)),
                     format_integer(group.valid_count),
                     format_integer(group.empty_count),
-                    format_integer(group.invalid_count),
                 ]
             })
             .collect();
@@ -1579,21 +1544,14 @@ impl<'a> PdfReportBuilder<'a> {
                     .map(|group| group.empty_count)
                     .sum::<usize>(),
             ),
-            format_integer(
-                by_product
-                    .iter()
-                    .map(|group| group.invalid_count)
-                    .sum::<usize>(),
-            ),
         ];
 
         self.write_table(
             &[
-                ("Producto", 64.0, false),
+                ("Producto", 84.0, false),
                 ("Suma", 40.0, true),
                 ("Con valor", 24.0, true),
                 ("Sin valor", 23.0, true),
-                ("No reconocido", 23.0, true),
             ],
             &rows,
             Some(&total_row),
@@ -1602,7 +1560,7 @@ impl<'a> PdfReportBuilder<'a> {
         self.write_wrapped(
             MARGIN,
             CONTENT_WIDTH,
-            "Los leads sin producto se agrupan en «Sin producto». La suma de los productos coincide con el total del reporte.",
+            "Los leads sin producto se agrupan en «Sin producto asignado». La suma de los productos coincide con el total del reporte.",
             7.5,
             MUTED,
             3.8,

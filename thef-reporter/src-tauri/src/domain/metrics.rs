@@ -106,17 +106,16 @@ pub struct EstimatedValueMetrics {
     pub column: String,
     pub valid_count: usize,
     pub empty_count: usize,
-    pub invalid_count: usize,
     pub sum: Option<f64>,
     pub average: Option<f64>,
-    pub invalid_samples: Vec<String>,
 }
 
 /// Estimated value grouped by the status bucket of each included record.
 ///
-/// A status with no valid amounts keeps `sum = None`; only categories that
+/// A status with no numeric amounts keeps `sum = None`; only categories that
 /// actually contain records are present, so the counts reconcile with the
-/// included rows without inventing zeroes for unused statuses.
+/// included rows without inventing zeroes for unused statuses. Empty and
+/// non-numeric cells are grouped under "without value".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EstimatedValueByStatus {
@@ -125,14 +124,14 @@ pub struct EstimatedValueByStatus {
     pub sum: Option<f64>,
     pub valid_count: usize,
     pub empty_count: usize,
-    pub invalid_count: usize,
 }
 
 /// Estimated value grouped by product.
 ///
 /// Every product keeps the same key, label and color used by the commercial
-/// product tables. `sum` stays `None` when the product has no valid amounts;
-/// empty and invalid cells are counted separately and never treated as zero.
+/// product tables. `sum` stays `None` when the product has no numeric amounts;
+/// empty and non-numeric cells are counted under "without value" and never
+/// treated as zero.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EstimatedValueByProduct {
@@ -142,7 +141,6 @@ pub struct EstimatedValueByProduct {
     pub sum: Option<f64>,
     pub valid_count: usize,
     pub empty_count: usize,
-    pub invalid_count: usize,
 }
 
 /// One category inside a responsible detail block.
@@ -329,7 +327,7 @@ impl ReportMetrics {
         }
 
         if let Some(estimated) = &self.estimated_value {
-            let total = estimated.valid_count + estimated.empty_count + estimated.invalid_count;
+            let total = estimated.valid_count + estimated.empty_count;
             if total != self.total_records {
                 errors.push(format!(
                     "El valor de cotización clasificó {total} registros, pero el total es {}.",
@@ -341,7 +339,7 @@ impl ReportMetrics {
         if let Some(by_status) = &self.estimated_value_by_status {
             let classified: usize = by_status
                 .iter()
-                .map(|group| group.valid_count + group.empty_count + group.invalid_count)
+                .map(|group| group.valid_count + group.empty_count)
                 .sum();
             if classified != self.total_records {
                 errors.push(format!(
@@ -374,7 +372,7 @@ impl ReportMetrics {
         if let Some(by_product) = &self.estimated_value_by_product {
             let classified: usize = by_product
                 .iter()
-                .map(|group| group.valid_count + group.empty_count + group.invalid_count)
+                .map(|group| group.valid_count + group.empty_count)
                 .sum();
             if classified != self.total_records {
                 errors.push(format!(
@@ -386,13 +384,9 @@ impl ReportMetrics {
             if let Some(overall) = &self.estimated_value {
                 let valid: usize = by_product.iter().map(|group| group.valid_count).sum();
                 let empty: usize = by_product.iter().map(|group| group.empty_count).sum();
-                let invalid: usize = by_product.iter().map(|group| group.invalid_count).sum();
-                if valid != overall.valid_count
-                    || empty != overall.empty_count
-                    || invalid != overall.invalid_count
-                {
+                if valid != overall.valid_count || empty != overall.empty_count {
                     errors.push(
-                        "Los valores válidos, vacíos o inválidos por producto no coinciden con el total."
+                        "Los valores con valor o sin valor por producto no coinciden con el total."
                             .into(),
                     );
                 }
@@ -571,8 +565,7 @@ fn check_responsible_details(
         }
 
         if let Some(estimated) = &detail.estimated_value {
-            let classified =
-                estimated.valid_count + estimated.empty_count + estimated.invalid_count;
+            let classified = estimated.valid_count + estimated.empty_count;
             if classified != detail.total {
                 errors.push(format!(
                     "El valor de cotización de «{}» clasificó {classified} registros, pero declara {}.",
@@ -584,7 +577,7 @@ fn check_responsible_details(
                 let by_status_classified: usize = detail
                     .estimated_by_status
                     .iter()
-                    .map(|group| group.valid_count + group.empty_count + group.invalid_count)
+                    .map(|group| group.valid_count + group.empty_count)
                     .sum();
                 if by_status_classified != detail.total {
                     errors.push(format!(
@@ -610,7 +603,7 @@ fn check_responsible_details(
                 let by_product_classified: usize = detail
                     .estimated_by_product
                     .iter()
-                    .map(|group| group.valid_count + group.empty_count + group.invalid_count)
+                    .map(|group| group.valid_count + group.empty_count)
                     .sum();
                 if by_product_classified != detail.total {
                     errors.push(format!(
@@ -629,17 +622,11 @@ fn check_responsible_details(
                     .iter()
                     .map(|group| group.empty_count)
                     .sum();
-                let by_product_invalid: usize = detail
-                    .estimated_by_product
-                    .iter()
-                    .map(|group| group.invalid_count)
-                    .sum();
                 if by_product_valid != estimated.valid_count
                     || by_product_empty != estimated.empty_count
-                    || by_product_invalid != estimated.invalid_count
                 {
                     errors.push(format!(
-                        "Los valores válidos, vacíos o inválidos por producto de «{}» no coinciden con su total.",
+                        "Los valores con valor o sin valor por producto de «{}» no coinciden con su total.",
                         detail.label
                     ));
                 }
@@ -680,14 +667,10 @@ fn check_responsible_details(
             .filter_map(|detail| detail.estimated_value.as_ref())
             .map(|estimated| estimated.empty_count)
             .sum();
-        let detail_invalid: usize = details
-            .iter()
-            .filter_map(|detail| detail.estimated_value.as_ref())
-            .map(|estimated| estimated.invalid_count)
-            .sum();
-        if detail_empty != overall.empty_count || detail_invalid != overall.invalid_count {
+        if detail_empty != overall.empty_count {
             errors.push(
-                "Los valores vacíos o inválidos por responsable no coinciden con el total.".into(),
+                "Los leads sin valor de cotización por responsable no coinciden con el total."
+                    .into(),
             );
         }
 
@@ -1138,24 +1121,24 @@ struct EstimatedValueAccumulator {
     sum: f64,
     valid_count: usize,
     empty_count: usize,
-    invalid_count: usize,
 }
 
 impl EstimatedValueAccumulator {
     fn classify(&mut self, raw: &str) {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            self.empty_count += 1;
-        } else if let Some(value) = parse_estimated_value(trimmed) {
-            self.valid_count += 1;
-            self.sum += value;
-        } else {
-            self.invalid_count += 1;
+        match parse_estimated_value(trimmed) {
+            Some(value) => {
+                self.valid_count += 1;
+                self.sum += value;
+            }
+            None => {
+                self.empty_count += 1;
+            }
         }
     }
 
     fn total(&self) -> usize {
-        self.valid_count + self.empty_count + self.invalid_count
+        self.valid_count + self.empty_count
     }
 }
 
@@ -1230,7 +1213,7 @@ impl MetricsEngine {
                 let raw = cell(row, column.index);
                 let key = normalize_key(raw);
                 let label = if key.is_empty() {
-                    "Sin producto".to_string()
+                    "Sin producto asignado".to_string()
                 } else {
                     normalize_display(raw)
                 };
@@ -1500,7 +1483,6 @@ impl MetricsEngine {
                             },
                             valid_count: accumulator.valid_count,
                             empty_count: accumulator.empty_count,
-                            invalid_count: accumulator.invalid_count,
                         })
                     })
                     .collect(),
@@ -1529,7 +1511,6 @@ impl MetricsEngine {
                             },
                             valid_count: accumulator.valid_count,
                             empty_count: accumulator.empty_count,
-                            invalid_count: accumulator.invalid_count,
                         })
                     })
                     .collect(),
@@ -1672,7 +1653,6 @@ fn estimated_value_from_accumulator(
         column: column.to_string(),
         valid_count: accumulator.valid_count,
         empty_count: accumulator.empty_count,
-        invalid_count: accumulator.invalid_count,
         sum: if accumulator.valid_count > 0 {
             Some(accumulator.sum)
         } else {
@@ -1683,7 +1663,6 @@ fn estimated_value_from_accumulator(
         } else {
             None
         },
-        invalid_samples: Vec::new(),
     }
 }
 
@@ -1773,7 +1752,6 @@ fn build_responsible_details(
                                 },
                                 valid_count: accumulator.valid_count,
                                 empty_count: accumulator.empty_count,
-                                invalid_count: accumulator.invalid_count,
                             })
                         })
                         .collect()
@@ -1802,7 +1780,6 @@ fn build_responsible_details(
                                 },
                                 valid_count: accumulator.valid_count,
                                 empty_count: accumulator.empty_count,
-                                invalid_count: accumulator.invalid_count,
                             })
                         })
                         .collect()
@@ -1901,17 +1878,10 @@ fn analyze_estimated_value(
 ) -> EstimatedValueMetrics {
     let mut valid_count = 0usize;
     let mut empty_count = 0usize;
-    let mut invalid_count = 0usize;
     let mut sum = 0.0f64;
-    let mut invalid_samples: Vec<String> = Vec::new();
 
     for row in rows {
         let raw = cell(row, column.index).trim();
-
-        if raw.is_empty() {
-            empty_count += 1;
-            continue;
-        }
 
         match parse_estimated_value(raw) {
             Some(value) => {
@@ -1919,24 +1889,9 @@ fn analyze_estimated_value(
                 sum += value;
             }
             None => {
-                invalid_count += 1;
-                if invalid_samples.len() < MAX_SAMPLES {
-                    invalid_samples.push(normalize_display(raw));
-                }
+                empty_count += 1;
             }
         }
-    }
-
-    if invalid_count > 0 {
-        let sample_suffix = if invalid_samples.is_empty() {
-            String::new()
-        } else {
-            format!(": {}", invalid_samples.join(", "))
-        };
-        warnings.push(format!(
-            "{} valor(es) de «{}» no son numéricos y se omitieron del cálculo{}.",
-            invalid_count, column.header, sample_suffix
-        ));
     }
 
     if valid_count == 0 {
@@ -1950,14 +1905,12 @@ fn analyze_estimated_value(
         column: column.header.clone(),
         valid_count,
         empty_count,
-        invalid_count,
         sum: if valid_count > 0 { Some(sum) } else { None },
         average: if valid_count > 0 {
             Some(sum / valid_count as f64)
         } else {
             None
         },
-        invalid_samples,
     }
 }
 
@@ -2562,17 +2515,9 @@ mod tests {
 
         let estimated = metrics.estimated_value.expect("estimated value");
         assert_eq!(estimated.valid_count, 3);
-        assert_eq!(estimated.empty_count, 1);
-        assert_eq!(estimated.invalid_count, 1);
+        assert_eq!(estimated.empty_count, 2);
         assert!((estimated.sum.expect("sum") - 3703.12).abs() < 1e-9);
         assert!((estimated.average.expect("average") - 3703.12 / 3.0).abs() < 1e-9);
-        assert_eq!(estimated.invalid_samples, vec!["N/A"]);
-        assert!(
-            metrics
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("no son numéricos"))
-        );
     }
 
     #[test]
@@ -2587,7 +2532,6 @@ mod tests {
         let estimated = metrics.estimated_value.expect("estimated value");
         assert_eq!(estimated.valid_count, 0);
         assert_eq!(estimated.empty_count, 2);
-        assert_eq!(estimated.invalid_count, 0);
         assert_eq!(estimated.sum, None);
         assert_eq!(estimated.average, None);
         assert!(
@@ -2853,7 +2797,7 @@ mod tests {
         );
         let luis_estimated = luis.estimated_value.as_ref().expect("Luis estimated value");
         assert_eq!(luis_estimated.valid_count, 1);
-        assert_eq!(luis_estimated.invalid_count, 1);
+        assert_eq!(luis_estimated.empty_count, 1);
 
         for detail in details {
             assert_eq!(
@@ -2947,7 +2891,6 @@ mod tests {
             .expect("Compra group");
         assert_eq!(compra.valid_count, 1);
         assert_eq!(compra.empty_count, 1);
-        assert_eq!(compra.invalid_count, 0);
         assert!((compra.sum.expect("compra sum") - 1234.56).abs() < 1e-9);
 
         let nuevo = groups
@@ -2955,12 +2898,12 @@ mod tests {
             .find(|group| group.label == "Nuevo")
             .expect("Nuevo group");
         assert_eq!(nuevo.valid_count, 1);
-        assert_eq!(nuevo.invalid_count, 1);
+        assert_eq!(nuevo.empty_count, 1);
         assert_eq!(nuevo.sum, Some(500.0));
 
         let classified: usize = groups
             .iter()
-            .map(|group| group.valid_count + group.empty_count + group.invalid_count)
+            .map(|group| group.valid_count + group.empty_count)
             .sum();
         assert_eq!(classified, metrics.total_records);
         assert!(
@@ -2996,7 +2939,7 @@ mod tests {
 
         let missing = groups
             .iter()
-            .find(|group| group.label == "Sin producto")
+            .find(|group| group.label == "Sin producto asignado")
             .expect("missing product group");
         assert_eq!(missing.valid_count, 1);
         assert_eq!(missing.sum, Some(250.0));
@@ -3006,13 +2949,12 @@ mod tests {
             .find(|group| group.label == "Plan B")
             .expect("Plan B group");
         assert_eq!(plan_b.valid_count, 0);
-        assert_eq!(plan_b.empty_count, 1);
-        assert_eq!(plan_b.invalid_count, 1);
+        assert_eq!(plan_b.empty_count, 2);
         assert_eq!(plan_b.sum, None);
 
         let classified: usize = groups
             .iter()
-            .map(|group| group.valid_count + group.empty_count + group.invalid_count)
+            .map(|group| group.valid_count + group.empty_count)
             .sum();
         assert_eq!(classified, metrics.total_records);
         let product_sum: f64 = groups.iter().filter_map(|group| group.sum).sum();

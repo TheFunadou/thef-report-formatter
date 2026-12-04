@@ -16,7 +16,7 @@ Aplicación de escritorio **offline** para convertir exportaciones CSV de un CRM
 - Permite abrir cada reporte generado o mostrarlo en su carpeta desde la propia aplicación.
 - Incluye un filtro por responsable en **Resumen** y **Análisis comercial** del XLSX que recalcula tablas, indicadores y gráficas sin macros.
 - Añade al PDF ejecutivo el comparativo por responsable y bloques completos de estatus, prioridad, producto, origen, medio y **Valor de cotización**.
-- Explica cada indicador en la hoja **Guía de lectura** del XLSX y en el **Glosario de indicadores** del PDF, incluidos los valores reconocidos, sin valor y no reconocidos del **Valor de cotización**.
+- Explica cada indicador en la hoja **Guía de lectura** del XLSX y en el **Glosario de indicadores** del PDF, incluidos los valores con valor y sin valor del **Valor de cotización** y el grupo **Sin producto asignado**.
 - Comprueba si hay actualizaciones publicadas en GitHub Releases y permite instalarlas desde la app cuando el paquete lo admite.
 
 ### Filtro por responsable en el XLSX

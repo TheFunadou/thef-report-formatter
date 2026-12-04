@@ -10,8 +10,7 @@ use crate::domain::report::{
 };
 use crate::domain::report_data::ReportData;
 use crate::domain::report_guide::{
-    EMPTY_VALUE_NOTE, INVALID_VALUE_NOTE, ReportGuideFormat, VALID_VALUE_NOTE, build_report_guide,
-    quoted_samples,
+    EMPTY_VALUE_NOTE, ReportGuideFormat, VALID_VALUE_NOTE, build_report_guide,
 };
 use chrono::NaiveDate;
 use rust_xlsxwriter::{
@@ -117,7 +116,6 @@ struct FilterLayout {
     estimated_sum_col: u16,
     estimated_valid_col: u16,
     estimated_empty_col: u16,
-    estimated_invalid_col: u16,
     status_cols: Vec<u16>,
     priority_cols: Vec<u16>,
     priority_conversion_cols: Vec<u16>,
@@ -130,11 +128,9 @@ struct FilterLayout {
     estimated_status_sum_cols: Vec<u16>,
     estimated_status_valid_cols: Vec<u16>,
     estimated_status_empty_cols: Vec<u16>,
-    estimated_status_invalid_cols: Vec<u16>,
     estimated_product_sum_cols: Vec<u16>,
     estimated_product_valid_cols: Vec<u16>,
     estimated_product_empty_cols: Vec<u16>,
-    estimated_product_invalid_cols: Vec<u16>,
     last_column: u16,
     /// Zero-based row index of the last responsible row on the hidden sheet.
     last_data_row: u32,
@@ -157,7 +153,6 @@ impl FilterLayout {
         let estimated_sum_col = allocate_columns(&mut col, 1)[0];
         let estimated_valid_col = allocate_columns(&mut col, 1)[0];
         let estimated_empty_col = allocate_columns(&mut col, 1)[0];
-        let estimated_invalid_col = allocate_columns(&mut col, 1)[0];
 
         let status_cols = allocate_columns(&mut col, metrics.status.buckets.len());
         let priority_cols = allocate_columns(&mut col, metrics.priority.buckets.len());
@@ -177,7 +172,6 @@ impl FilterLayout {
         let estimated_status_sum_cols = allocate_columns(&mut col, estimated_status_count);
         let estimated_status_valid_cols = allocate_columns(&mut col, estimated_status_count);
         let estimated_status_empty_cols = allocate_columns(&mut col, estimated_status_count);
-        let estimated_status_invalid_cols = allocate_columns(&mut col, estimated_status_count);
 
         let estimated_product_count = metrics
             .estimated_value_by_product
@@ -187,7 +181,6 @@ impl FilterLayout {
         let estimated_product_sum_cols = allocate_columns(&mut col, estimated_product_count);
         let estimated_product_valid_cols = allocate_columns(&mut col, estimated_product_count);
         let estimated_product_empty_cols = allocate_columns(&mut col, estimated_product_count);
-        let estimated_product_invalid_cols = allocate_columns(&mut col, estimated_product_count);
 
         Some(Self {
             responsible_col,
@@ -196,7 +189,6 @@ impl FilterLayout {
             estimated_sum_col,
             estimated_valid_col,
             estimated_empty_col,
-            estimated_invalid_col,
             status_cols,
             priority_cols,
             priority_conversion_cols,
@@ -209,11 +201,9 @@ impl FilterLayout {
             estimated_status_sum_cols,
             estimated_status_valid_cols,
             estimated_status_empty_cols,
-            estimated_status_invalid_cols,
             estimated_product_sum_cols,
             estimated_product_valid_cols,
             estimated_product_empty_cols,
-            estimated_product_invalid_cols,
             last_column: col.saturating_sub(1),
             last_data_row: details.len() as u32 + 1,
         })
@@ -291,7 +281,6 @@ fn write_filter_sheet(
     headers[layout.estimated_sum_col as usize] = "Valor de cotización".to_string();
     headers[layout.estimated_valid_col as usize] = "Con valor de cotización".to_string();
     headers[layout.estimated_empty_col as usize] = "Sin valor de cotización".to_string();
-    headers[layout.estimated_invalid_col as usize] = "Valor no reconocido".to_string();
 
     for (index, bucket) in metrics.status.buckets.iter().enumerate() {
         headers[layout.status_cols[index] as usize] = format!("Estatus · {}", bucket.label);
@@ -326,8 +315,6 @@ fn write_filter_sheet(
                 format!("Con valor de cotización · {}", group.label);
             headers[layout.estimated_status_empty_cols[index] as usize] =
                 format!("Sin valor de cotización · {}", group.label);
-            headers[layout.estimated_status_invalid_cols[index] as usize] =
-                format!("Valor no reconocido · {}", group.label);
         }
     }
     if let Some(groups) = metrics.estimated_value_by_product.as_ref() {
@@ -338,8 +325,6 @@ fn write_filter_sheet(
                 format!("Con valor de cotización producto · {}", group.label);
             headers[layout.estimated_product_empty_cols[index] as usize] =
                 format!("Sin valor de cotización producto · {}", group.label);
-            headers[layout.estimated_product_invalid_cols[index] as usize] =
-                format!("Valor no reconocido producto · {}", group.label);
         }
     }
 
@@ -398,7 +383,6 @@ fn responsible_row_values(
         values[layout.estimated_sum_col as usize] = estimated.sum.unwrap_or(0.0);
         values[layout.estimated_valid_col as usize] = estimated.valid_count as f64;
         values[layout.estimated_empty_col as usize] = estimated.empty_count as f64;
-        values[layout.estimated_invalid_col as usize] = estimated.invalid_count as f64;
     }
 
     for (index, bucket) in detail.status.iter().enumerate() {
@@ -451,8 +435,6 @@ fn responsible_row_values(
             values[layout.estimated_status_sum_cols[index] as usize] = entry.sum.unwrap_or(0.0);
             values[layout.estimated_status_valid_cols[index] as usize] = entry.valid_count as f64;
             values[layout.estimated_status_empty_cols[index] as usize] = entry.empty_count as f64;
-            values[layout.estimated_status_invalid_cols[index] as usize] =
-                entry.invalid_count as f64;
         }
     }
 
@@ -468,8 +450,6 @@ fn responsible_row_values(
             values[layout.estimated_product_sum_cols[index] as usize] = entry.sum.unwrap_or(0.0);
             values[layout.estimated_product_valid_cols[index] as usize] = entry.valid_count as f64;
             values[layout.estimated_product_empty_cols[index] as usize] = entry.empty_count as f64;
-            values[layout.estimated_product_invalid_cols[index] as usize] =
-                entry.invalid_count as f64;
         }
     }
 
@@ -1253,23 +1233,18 @@ fn write_estimated_value_section(
     write_header_row(worksheet, *row, &["Métrica", "Resultado", "Leads"])?;
     *row += 1;
 
-    let metric_rows: [(&str, Option<f64>, usize); 4] = [
+    let metric_rows: [(&str, Option<f64>, usize); 3] = [
         (
-            "Suma de valores de los leads",
+            "Valor estimado (suma de leads)",
             estimated.sum,
             estimated.valid_count,
         ),
         (
-            "Promedio de valor por lead",
+            "Promedio de valor estimado por cada lead",
             estimated.average,
             estimated.valid_count,
         ),
         ("Leads sin valor de cotización", None, estimated.empty_count),
-        (
-            "Valores no reconocidos (excluidos)",
-            None,
-            estimated.invalid_count,
-        ),
     ];
     for (index, (label, value, count)) in metric_rows.iter().enumerate() {
         worksheet.write_string(*row, 0, *label)?;
@@ -1290,22 +1265,21 @@ fn write_estimated_value_section(
                         .map(|value| value.to_string())
                         .unwrap_or_else(|| "Sin datos".to_string()),
                 ),
-                2 => (
+                _ => (
                     format!("={}", layout.sumif(layout.estimated_empty_col)),
                     count.to_string(),
                 ),
-                _ => (
-                    format!("={}", layout.sumif(layout.estimated_invalid_col)),
-                    count.to_string(),
-                ),
             };
-            write_formula_cell(worksheet, *row, 1, &formula, &cached, &decimal_format())?;
+            let format = if index < 2 {
+                decimal_format()
+            } else {
+                count_format()
+            };
+            write_formula_cell(worksheet, *row, 1, &formula, &cached, &format)?;
             let count_formula = if index < 2 {
                 layout.sumif(layout.estimated_valid_col)
-            } else if index == 2 {
-                layout.sumif(layout.estimated_empty_col)
             } else {
-                layout.sumif(layout.estimated_invalid_col)
+                layout.sumif(layout.estimated_empty_col)
             };
             write_formula_cell(
                 worksheet,
@@ -1330,7 +1304,7 @@ fn write_estimated_value_section(
     }
 
     *row += 1;
-    write_estimated_value_help(worksheet, row, &estimated.invalid_samples, 4)?;
+    write_estimated_value_help(worksheet, row, 4)?;
     worksheet.merge_range(
         *row,
         0,
@@ -1385,7 +1359,7 @@ fn write_estimated_value_by_status_section(
         *row,
         0,
         *row,
-        4,
+        3,
         "Valor de cotización por estatus",
         &section_format(),
     )?;
@@ -1398,7 +1372,6 @@ fn write_estimated_value_by_status_section(
             "Suma",
             "Con valor de cotización",
             "Sin valor de cotización",
-            "Valor no reconocido",
         ],
     )?;
     *row += 1;
@@ -1413,11 +1386,10 @@ fn write_estimated_value_by_status_section(
         )?;
         if let Some(filter) = filter {
             let layout = &filter.layout;
-            if let (Some(sum_col), Some(valid_col), Some(empty_col), Some(invalid_col)) = (
+            if let (Some(sum_col), Some(valid_col), Some(empty_col)) = (
                 layout.estimated_status_sum_cols.get(index),
                 layout.estimated_status_valid_cols.get(index),
                 layout.estimated_status_empty_cols.get(index),
-                layout.estimated_status_invalid_cols.get(index),
             ) {
                 let valid = layout.sumif(*valid_col);
                 write_formula_cell(
@@ -1444,14 +1416,6 @@ fn write_estimated_value_by_status_section(
                     &group.empty_count.to_string(),
                     &count_format(),
                 )?;
-                write_formula_cell(
-                    worksheet,
-                    *row,
-                    4,
-                    &format!("={}", layout.sumif(*invalid_col)),
-                    &group.invalid_count.to_string(),
-                    &count_format(),
-                )?;
             }
         } else {
             worksheet.write_number_with_format(
@@ -1472,12 +1436,6 @@ fn write_estimated_value_by_status_section(
                 group.empty_count as f64,
                 &count_format(),
             )?;
-            worksheet.write_number_with_format(
-                *row,
-                4,
-                group.invalid_count as f64,
-                &count_format(),
-            )?;
         }
         *row += 1;
     }
@@ -1486,14 +1444,12 @@ fn write_estimated_value_by_status_section(
     let total_sum: f64 = by_status.iter().filter_map(|group| group.sum).sum();
     let total_valid: usize = by_status.iter().map(|group| group.valid_count).sum();
     let total_empty: usize = by_status.iter().map(|group| group.empty_count).sum();
-    let total_invalid: usize = by_status.iter().map(|group| group.invalid_count).sum();
     worksheet.write_string_with_format(*row, 0, "Total", &total_format())?;
     if filter.is_some() {
         for (column, cached) in [
             (1u16, total_sum.to_string()),
             (2, total_valid.to_string()),
             (3, total_empty.to_string()),
-            (4, total_invalid.to_string()),
         ] {
             let range = format!(
                 "{}{}:{}{}",
@@ -1520,7 +1476,6 @@ fn write_estimated_value_by_status_section(
         worksheet.write_number_with_format(*row, 1, total_sum, &decimal_format())?;
         worksheet.write_number_with_format(*row, 2, total_valid as f64, &count_format())?;
         worksheet.write_number_with_format(*row, 3, total_empty as f64, &count_format())?;
-        worksheet.write_number_with_format(*row, 4, total_invalid as f64, &count_format())?;
     }
     *row += 1;
 
@@ -1528,8 +1483,8 @@ fn write_estimated_value_by_status_section(
         *row,
         0,
         *row,
-        4,
-        "Si no hubo valores reconocidos se muestra 0.00; un lead sin valor de cotización no se cuenta como cero del CRM.",
+        3,
+        "Los valores no numéricos se toman como 0.00 y se cuentan como sin valor de cotización.",
         &note_format(),
     )?;
     *row += 1;
@@ -1590,7 +1545,7 @@ fn write_estimated_value_by_product_section(
             *row,
             0,
             *row,
-            4,
+            3,
             "No hay registros con producto para desglosar el valor de cotización.",
             &note_format(),
         )?;
@@ -1603,7 +1558,7 @@ fn write_estimated_value_by_product_section(
         *row,
         0,
         *row,
-        4,
+        3,
         "Valor de cotización por producto",
         &section_format(),
     )?;
@@ -1616,7 +1571,6 @@ fn write_estimated_value_by_product_section(
             "Suma",
             "Con valor de cotización",
             "Sin valor de cotización",
-            "Valor no reconocido",
         ],
     )?;
     *row += 1;
@@ -1631,11 +1585,10 @@ fn write_estimated_value_by_product_section(
         )?;
         if let Some(filter) = filter {
             let layout = &filter.layout;
-            if let (Some(sum_col), Some(valid_col), Some(empty_col), Some(invalid_col)) = (
+            if let (Some(sum_col), Some(valid_col), Some(empty_col)) = (
                 layout.estimated_product_sum_cols.get(index),
                 layout.estimated_product_valid_cols.get(index),
                 layout.estimated_product_empty_cols.get(index),
-                layout.estimated_product_invalid_cols.get(index),
             ) {
                 let valid = layout.sumif(*valid_col);
                 write_formula_cell(
@@ -1662,14 +1615,6 @@ fn write_estimated_value_by_product_section(
                     &group.empty_count.to_string(),
                     &count_format(),
                 )?;
-                write_formula_cell(
-                    worksheet,
-                    *row,
-                    4,
-                    &format!("={}", layout.sumif(*invalid_col)),
-                    &group.invalid_count.to_string(),
-                    &count_format(),
-                )?;
             }
         } else {
             worksheet.write_number_with_format(
@@ -1690,12 +1635,6 @@ fn write_estimated_value_by_product_section(
                 group.empty_count as f64,
                 &count_format(),
             )?;
-            worksheet.write_number_with_format(
-                *row,
-                4,
-                group.invalid_count as f64,
-                &count_format(),
-            )?;
         }
         *row += 1;
     }
@@ -1704,14 +1643,12 @@ fn write_estimated_value_by_product_section(
     let total_sum: f64 = by_product.iter().filter_map(|group| group.sum).sum();
     let total_valid: usize = by_product.iter().map(|group| group.valid_count).sum();
     let total_empty: usize = by_product.iter().map(|group| group.empty_count).sum();
-    let total_invalid: usize = by_product.iter().map(|group| group.invalid_count).sum();
     worksheet.write_string_with_format(*row, 0, "Total", &total_format())?;
     if filter.is_some() {
         for (column, cached) in [
             (1u16, total_sum.to_string()),
             (2, total_valid.to_string()),
             (3, total_empty.to_string()),
-            (4, total_invalid.to_string()),
         ] {
             let range = format!(
                 "{}{}:{}{}",
@@ -1738,7 +1675,6 @@ fn write_estimated_value_by_product_section(
         worksheet.write_number_with_format(*row, 1, total_sum, &decimal_format())?;
         worksheet.write_number_with_format(*row, 2, total_valid as f64, &count_format())?;
         worksheet.write_number_with_format(*row, 3, total_empty as f64, &count_format())?;
-        worksheet.write_number_with_format(*row, 4, total_invalid as f64, &count_format())?;
     }
     *row += 1;
 
@@ -1746,8 +1682,8 @@ fn write_estimated_value_by_product_section(
         *row,
         0,
         *row,
-        4,
-        "Los leads sin producto se agrupan en «Sin producto». La suma de los productos coincide con el total del reporte.",
+        3,
+        "Los leads sin producto se agrupan en «Sin producto asignado». La suma de los productos coincide con el total del reporte.",
         &note_format(),
     )?;
     *row += 1;
@@ -1773,7 +1709,7 @@ fn write_estimated_value_by_product_section(
             *row,
             0,
             *row,
-            4,
+            3,
             "No hay valores de cotización por producto; no se dibujó la gráfica.",
             &note_format(),
         )?;
@@ -1784,13 +1720,12 @@ fn write_estimated_value_by_product_section(
     Ok(())
 }
 
-/// Explains valid, empty and invalid values next to every estimated-value
-/// table. The same wording appears in the reading guide so users can audit a
-/// figure without leaving the sheet.
+/// Explains valid and missing values next to every estimated-value table.
+/// The same wording appears in the reading guide so users can audit a figure
+/// without leaving the sheet.
 fn write_estimated_value_help(
     worksheet: &mut Worksheet,
     row: &mut u32,
-    invalid_samples: &[String],
     last_col: u16,
 ) -> Result<(), ReportError> {
     worksheet.merge_range(
@@ -1803,23 +1738,8 @@ fn write_estimated_value_help(
     )?;
     *row += 1;
 
-    for note in [VALID_VALUE_NOTE, EMPTY_VALUE_NOTE, INVALID_VALUE_NOTE] {
+    for note in [VALID_VALUE_NOTE, EMPTY_VALUE_NOTE] {
         worksheet.merge_range(*row, 0, *row, last_col, note, &note_format())?;
-        *row += 1;
-    }
-
-    if !invalid_samples.is_empty() {
-        worksheet.merge_range(
-            *row,
-            0,
-            *row,
-            last_col,
-            &format!(
-                "Ejemplos de valores no reconocidos detectados en el archivo: {}.",
-                quoted_samples(invalid_samples)
-            ),
-            &warning_format(),
-        )?;
         *row += 1;
     }
 
@@ -1997,7 +1917,13 @@ fn write_responsible_leads(
         write_header_row(
             worksheet,
             *row,
-            &["Responsable", "Leads", "Ventas realizadas", "% del total"],
+            &[
+                "Responsable",
+                "Leads",
+                "Ventas realizadas",
+                "Tasa de venta",
+                "% del total",
+            ],
         )?;
         *row += 1;
         let first_data_row = *row;
@@ -2032,6 +1958,16 @@ fn write_responsible_leads(
                 *row,
                 3,
                 &format!(
+                    "=IF(OR(B{excel_row}=\"\",B{excel_row}=0),\"\",C{excel_row}/B{excel_row})"
+                ),
+                &share_of_total(detail.conversions, detail.total).to_string(),
+                &percent_format(),
+            )?;
+            write_formula_cell(
+                worksheet,
+                *row,
+                4,
+                &format!(
                     "=IF(OR(B{excel_row}=\"\",{leads_total}=0),\"\",B{excel_row}/{leads_total})"
                 ),
                 &share_of_total(detail.total, total_leads).to_string(),
@@ -2062,6 +1998,14 @@ fn write_responsible_leads(
             worksheet,
             *row,
             3,
+            &format!("=IF(B{}=0,0,C{}/B{})", *row + 1, *row + 1, *row + 1),
+            &share_of_total(total_conversions, total_leads).to_string(),
+            &percent_format(),
+        )?;
+        write_formula_cell(
+            worksheet,
+            *row,
+            4,
             &format!("=IF(B{}=0,0,1)", *row + 1),
             if total_leads == 0 { "0" } else { "1" },
             &percent_format(),
@@ -2073,7 +2017,7 @@ fn write_responsible_leads(
             0,
             *row,
             4,
-            "El porcentaje representa la participación de cada responsable sobre el total de leads de esta sección.",
+            "La tasa de venta compara las ventas realizadas de cada responsable con sus leads. El porcentaje representa la participación de cada responsable sobre el total de leads de esta sección.",
             &note_format(),
         )?;
         *row += 1;
@@ -2088,7 +2032,7 @@ fn write_responsible_leads(
         let conditional = ConditionalFormatFormula::new()
             .set_rule(rule.as_str())
             .set_format(&muted);
-        worksheet.add_conditional_format(first_data_row, 0, last_data_row, 3, &conditional)?;
+        worksheet.add_conditional_format(first_data_row, 0, last_data_row, 4, &conditional)?;
 
         if total_leads > 0 {
             let colors: Vec<Color> = details
@@ -2144,7 +2088,13 @@ fn write_responsible_leads(
     write_header_row(
         worksheet,
         *row,
-        &["Responsable", "Leads", "Ventas realizadas", "% del total"],
+        &[
+            "Responsable",
+            "Leads",
+            "Ventas realizadas",
+            "Tasa de venta",
+            "% del total",
+        ],
     )?;
     *row += 1;
     let first_data_row = *row;
@@ -2156,6 +2106,12 @@ fn write_responsible_leads(
         worksheet.write_number_with_format(
             *row,
             3,
+            share_of_total(group.conversions, group.total),
+            &percent_format(),
+        )?;
+        worksheet.write_number_with_format(
+            *row,
+            4,
             share_of_total(group.total, total_leads),
             &percent_format(),
         )?;
@@ -2169,6 +2125,12 @@ fn write_responsible_leads(
     worksheet.write_number_with_format(
         *row,
         3,
+        share_of_total(total_conversions, total_leads),
+        &percent_format(),
+    )?;
+    worksheet.write_number_with_format(
+        *row,
+        4,
         share_of_total(total_leads, total_leads),
         &percent_format(),
     )?;
@@ -2179,7 +2141,7 @@ fn write_responsible_leads(
         0,
         *row,
         4,
-        "El porcentaje representa la participación de cada responsable sobre el total de leads de esta sección.",
+        "La tasa de venta compara las ventas realizadas de cada responsable con sus leads. El porcentaje representa la participación de cada responsable sobre el total de leads de esta sección.",
         &note_format(),
     )?;
     *row += 1;
@@ -2620,9 +2582,8 @@ fn write_estimated_value(
     let rows = [
         "Leads con valor de cotización",
         "Leads sin valor de cotización",
-        "Leads con valor no reconocido",
-        "Suma de valores de los leads",
-        "Promedio de valor por lead",
+        "Valor estimado (suma de leads)",
+        "Promedio de valor estimado por cada lead",
     ];
 
     for (index, label) in rows.iter().enumerate() {
@@ -2638,10 +2599,6 @@ fn write_estimated_value(
                     estimated.empty_count.to_string(),
                 ),
                 2 => (
-                    format!("={}", layout.sumif(layout.estimated_invalid_col)),
-                    estimated.invalid_count.to_string(),
-                ),
-                3 => (
                     format!("=IF({valid}=0,\"Sin datos\",{sum})"),
                     estimated
                         .sum
@@ -2656,7 +2613,7 @@ fn write_estimated_value(
                         .unwrap_or_else(|| "Sin datos".to_string()),
                 ),
             };
-            let format = if index < 3 {
+            let format = if index < 2 {
                 count_format()
             } else {
                 decimal_format()
@@ -2680,15 +2637,7 @@ fn write_estimated_value(
                         &count_format(),
                     )?;
                 }
-                2 => {
-                    worksheet.write_number_with_format(
-                        *row,
-                        1,
-                        estimated.invalid_count as f64,
-                        &count_format(),
-                    )?;
-                }
-                3 => match estimated.sum {
+                2 => match estimated.sum {
                     Some(sum) => {
                         worksheet.write_number_with_format(*row, 1, sum, &decimal_format())?;
                     }
@@ -2710,7 +2659,7 @@ fn write_estimated_value(
     }
 
     *row += 1;
-    write_estimated_value_help(worksheet, row, &estimated.invalid_samples, 3)?;
+    write_estimated_value_help(worksheet, row, 3)?;
     worksheet.merge_range(
         *row,
         0,
@@ -2776,11 +2725,22 @@ fn write_raw_data(workbook: &mut Workbook, data: &ReportData<'_>) -> Result<(), 
 
     // RAW preserves the cleaned values as text. This keeps leading zeros,
     // original date formats and identifiers intact; typed dates live in the
-    // Seguimiento sheet.
+    // Seguimiento sheet. The product column is the only exception: blank
+    // product cells are labelled so readers can distinguish them from other
+    // empty fields.
+    let product_index = column_index(
+        data.headers,
+        data.metrics.detected_columns.product.as_deref(),
+    );
     for (row_offset, values) in data.rows.iter().enumerate() {
         let excel_row = (row_offset + 1) as u32;
         for column in 0..column_count {
             let value = values.get(column).map(String::as_str).unwrap_or("");
+            let value = if product_index == Some(column) && value.trim().is_empty() {
+                "Sin producto asignado"
+            } else {
+                value
+            };
             worksheet.write_string(excel_row, column as u16, value)?;
         }
     }
@@ -2817,10 +2777,13 @@ fn write_raw_data(workbook: &mut Workbook, data: &ReportData<'_>) -> Result<(), 
     }
 
     for column in 0..column_count {
-        worksheet.set_column_width(
-            column as u16,
-            column_display_width(data.headers, data.rows, column),
-        )?;
+        let width = column_display_width(data.headers, data.rows, column);
+        let width = if product_index == Some(column) {
+            width.max(24.0)
+        } else {
+            width
+        };
+        worksheet.set_column_width(column as u16, width)?;
     }
 
     if !data.rows.is_empty() {
@@ -2962,7 +2925,7 @@ fn write_reading_guide(
         0,
         row,
         2,
-        "Los leads sin valor de cotización nunca se suman como cero. Los valores no reconocidos se excluyen y se reportan en Advertencias y notas. El archivo CSV original no se modifica.",
+        "Los leads sin valor de cotización se cuentan como sin valor; los valores no numéricos aportan 0.00 a la suma. El archivo CSV original no se modifica.",
         &note_format(),
     )?;
 

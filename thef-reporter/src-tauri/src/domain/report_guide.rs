@@ -5,8 +5,7 @@ use crate::domain::report::{MISSING_LABEL, MISSING_STATUS_LABEL, UNCATALOGUED_LA
 /// have to jump to the glossary to understand a count.
 pub const VALID_VALUE_NOTE: &str =
     "Valor de cotización reconocido: número interpretable que se incluye en la suma y el promedio.";
-pub const EMPTY_VALUE_NOTE: &str = "Lead sin valor de cotización: celda sin contenido que se cuenta aparte y no se interpreta como cero.";
-pub const INVALID_VALUE_NOTE: &str = "Valor no reconocido: contenido que no se pudo interpretar como número y se excluye de la suma y del promedio.";
+pub const EMPTY_VALUE_NOTE: &str = "Lead sin valor de cotización: celda vacía o contenido no numérico; se cuenta en «Sin valor de cotización» y su aporte a la suma es 0.00.";
 
 /// One row of the reading guide included in XLSX and PDF reports.
 ///
@@ -148,18 +147,11 @@ pub fn build_report_guide(
         });
         entries.push(ReportGuideEntry {
             concept: "Lead sin valor de cotización",
-            meaning: "La celda no tiene contenido después de quitar espacios.".to_string(),
-            calculation:
-                "Se cuenta aparte y nunca se trata como cero; no afecta la suma ni el promedio."
-                    .to_string(),
-        });
-        entries.push(ReportGuideEntry {
-            concept: "Valor no reconocido",
             meaning:
-                "La celda contiene texto, una fecha u otro contenido que no puede interpretarse como número."
+                "La celda está vacía o contiene texto que no puede interpretarse como número."
                     .to_string(),
             calculation:
-                "Se excluye de la suma y del promedio; los ejemplos se muestran en «Advertencias y notas»."
+                "Se cuenta en «Sin valor de cotización» y su aporte a la suma es 0.00; no se incluye en el promedio."
                     .to_string(),
         });
 
@@ -171,7 +163,7 @@ pub fn build_report_guide(
             entries.push(ReportGuideEntry {
                 concept: "Valor de cotización por estatus",
                 meaning:
-                    "Desglose de la suma y de los valores reconocidos, sin valor y no reconocidos para cada estatus."
+                    "Desglose de la suma y de los valores con valor y sin valor para cada estatus."
                         .to_string(),
                 calculation:
                     "Ayuda a ubicar qué etapa concentra el valor y qué celdas requieren corrección."
@@ -190,7 +182,7 @@ pub fn build_report_guide(
                     "Suma de los valores de cotización de todos los leads incluidos, agrupados por producto."
                         .to_string(),
                 calculation:
-                    "Incluye los leads con y sin venta, y el grupo «Sin producto». Reconciliación: la suma de los productos coincide con el total del reporte."
+                    "Incluye los leads con y sin venta, y el grupo «Sin producto asignado». Reconciliación: la suma de los productos coincide con el total del reporte."
                         .to_string(),
             });
         }
@@ -231,15 +223,6 @@ pub fn build_report_guide(
     entries
 }
 
-/// Quotes invalid samples for use in warning rows and notes.
-pub fn quoted_samples(samples: &[String]) -> String {
-    samples
-        .iter()
-        .map(|sample| format!("«{sample}»"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn guide_explains_valid_empty_and_invalid_values_with_column_name() {
+    fn guide_explains_valid_and_empty_values_with_column_name() {
         let metrics = analyze(
             &["responsable", "valor_estimado"],
             &[&["Ana", "100"], &["Luis", "pendiente"]],
@@ -278,13 +261,17 @@ mod tests {
         for concept in [
             "Valor de cotización reconocido",
             "Lead sin valor de cotización",
-            "Valor no reconocido",
         ] {
             assert!(
                 guide.iter().any(|entry| entry.concept == concept),
                 "missing guide row: {concept}"
             );
         }
+        assert!(
+            guide
+                .iter()
+                .all(|entry| entry.concept != "Valor no reconocido")
+        );
     }
 
     #[test]
@@ -318,11 +305,6 @@ mod tests {
                 .any(|concept| concept == "Lead sin valor de cotización")
         );
         assert!(
-            !concepts
-                .iter()
-                .any(|concept| concept == "Valor no reconocido")
-        );
-        assert!(
             concepts
                 .iter()
                 .any(|concept| concept == "Filtro por responsable")
@@ -349,11 +331,5 @@ mod tests {
                 .iter()
                 .any(|concept| concept == "Filtro por responsable")
         );
-    }
-
-    #[test]
-    fn quoted_samples_wraps_each_value() {
-        let samples = vec!["N/A".to_string(), "pendiente".to_string()];
-        assert_eq!(quoted_samples(&samples), "«N/A», «pendiente»");
     }
 }
