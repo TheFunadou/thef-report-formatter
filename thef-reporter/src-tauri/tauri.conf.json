@@ -49,7 +49,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFBOEM1MkJCQjI1QzVDN0MKUldSOFhGeXl1MUtNR2tGRHJhenFac1hGdTl2WFg0SGtMNHQ0bTlsQ2k0czFML0oyL25JL2pyajIK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDRCNzNGRTAwMTZFNkNBRDAKUldUUXl1WVdBUDV6U3pDdU0yd1h5K3MwcGh6cGhxdUtBZjZRYWJ0MG1Pc0ZIVXFxejFabFJ3anAK",
       "endpoints": [
         "https://github.com/TheFunadou/thef-report-formatter/releases/latest/download/latest.json"
       ],
